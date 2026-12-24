@@ -560,3 +560,94 @@ fn test_sanitize_and_git_path_helpers() {
         assert!(!is_valid_git_path(path), "{path:?} should be invalid");
     }
 }
+
+#[tokio::test]
+async fn test_gitproxy_strips_hop_by_hop_and_caps_error_response() {
+    let (req_tx, mut req_rx) = mpsc::channel::<http::HeaderMap>(1);
+    let upstream_app = Router::new().fallback(move |request: Request<Body>| {
+        let req_tx = req_tx.clone();
+        async move {
+            let path = request.uri().path().to_owned();
+            if path.ends_with("/HEAD") {
+                let _ = req_tx.send(request.headers().clone()).await;
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header("connection", "x-resp-hop")
+                    .header("x-resp-hop", "drop-me")
+                    .header("keep-alive", "timeout=5")
+                    .header("x-keep", "retained")
+                    .body(Body::from("ref: refs/heads/main\n"))
+                    .unwrap();
+            }
+            let oversized = vec![b'e'; (1024 * 1024) + 4096];
+            Response::builder()
+                .status(StatusCode::BAD_GATEWAY)
+                .header("connection", "x-err-hop")
+                .header("x-err-hop", "drop-me")
+                .header("content-encoding", "br")
+                .header("content-length", oversized.len().to_string())
+                .body(Body::from(oversized))
+                .unwrap()
+        }
+    });
+    let upstream = TestHttpServer::start(upstream_app).await;
+    let manager = new_manager(Some(Config {
+        session_ingress_url: upstream.base_url.clone(),
+        session_id: "session-123".to_owned(),
+        repo_auths: vec![repo_auth("anthropic/demo", "github", "repo-token")],
+        ..Config::default()
+    }))
+    .unwrap();
+    let base_url = manager.start(&CancellationToken::new()).await.unwrap();
+    let client = reqwest::Client::new();
+
+    let ok_response = client
+        .get(format!("{base_url}/git/anthropic/demo.git/HEAD"))
+        .header(AUTHORIZATION, "Basic client-auth")
+        .header("connection", "x-req-hop")
+        .header("x-req-hop", "must-strip")
+        .header("proxy-authorization", "Basic proxy-secret")
+        .header("x-forward", "keep-me")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_response.status(), StatusCode::OK);
+    let ok_headers = ok_response.headers().clone();
+    assert!(ok_headers.get("x-resp-hop").is_none());
+    assert!(ok_headers.get("keep-alive").is_none());
+    assert_eq!(
+        ok_headers.get("x-keep").and_then(|v| v.to_str().ok()),
+        Some("retained")
+    );
+    let seen_req_headers = req_rx.recv().await.unwrap();
+    assert!(seen_req_headers.get("x-req-hop").is_none());
+    assert!(seen_req_headers.get("proxy-authorization").is_none());
+    assert_eq!(
+        seen_req_headers
+            .get("x-forward")
+            .and_then(|v| v.to_str().ok()),
+        Some("keep-me")
+    );
+
+    let err_response = client
+        .get(format!("{base_url}/git/anthropic/demo.git/info/refs"))
+        .header(AUTHORIZATION, "Basic client-auth")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(err_response.status(), StatusCode::BAD_GATEWAY);
+    let err_headers = err_response.headers().clone();
+    assert!(err_headers.get("x-err-hop").is_none());
+    assert!(err_headers.get("content-encoding").is_none());
+    assert_ne!(
+        err_headers
+            .get("content-length")
+            .and_then(|v| v.to_str().ok()),
+        Some("1052672")
+    );
+    let err_body = err_response.bytes().await.unwrap();
+    assert_eq!(err_body.len(), 1024 * 1024);
+
+    manager.stop(&CancellationToken::new()).await.unwrap();
+    upstream.stop().await;
+}

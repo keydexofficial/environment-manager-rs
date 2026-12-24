@@ -1203,4 +1203,83 @@ mod tests {
         assert_eq!(header(&results[0], "Oma-Result-Status"), "succeeded");
         assert!(String::from_utf8_lossy(&results[0].body).contains("finished"));
     }
+
+    #[tokio::test]
+    async fn replay_cap_handles_more_than_four_saved_results_without_underflow() {
+        let server = MockServer::start().await;
+        let directory = tempfile::tempdir().unwrap();
+        let runner = short_runner(&server, directory.path()).await;
+        tokio::fs::create_dir_all(&runner.directory).await.unwrap();
+        let completion = Completion {
+            status: "succeeded".into(),
+            reason: None,
+            body: br#"{"content":[{"type":"text","text":"saved"}],"isError":false}"#.to_vec(),
+        };
+        let encoded = serde_json::to_vec(&completion).unwrap();
+        let mut calls = Vec::new();
+        for _ in 0..6 {
+            let call = Call {
+                call_uuid: uuid::Uuid::new_v4().to_string(),
+                attempt: 1,
+                tool: "bash".into(),
+                input: json!({}),
+                state: "running".into(),
+                deadline_at: Utc::now() + chrono::Duration::seconds(60),
+            };
+            tokio::fs::write(runner.ledger(&call, "result"), &encoded)
+                .await
+                .unwrap();
+            calls.push(call);
+        }
+        let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reported = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let in_flight_ref = in_flight.clone();
+        let max_ref = max_in_flight.clone();
+        let reported_ref = reported.clone();
+        Mock::given(method("POST"))
+            .and(path("/claims"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"calls": []})))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .respond_with(move |_: &wiremock::Request| {
+                let current = in_flight_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                max_ref.fetch_max(current, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(80));
+                in_flight_ref.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                reported_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                ResponseTemplate::new(200)
+            })
+            .mount(&server)
+            .await;
+        let cancellation = CancellationToken::new();
+        let task = tokio::spawn(runner.clone().claim_loop(cancellation.clone()));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while reported.load(std::sync::atomic::Ordering::SeqCst) < calls.len() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            for call in &calls {
+                while tokio::fs::try_exists(runner.ledger(call, "result"))
+                    .await
+                    .unwrap()
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        cancellation.cancel();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let peak = max_in_flight.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            peak >= 1 && peak <= 4,
+            "expected 1..=4 concurrent replays, got {peak}"
+        );
+    }
 }

@@ -373,3 +373,59 @@ async fn json_fallback_uses_go_escaping_and_execution_field_order() {
     assert_eq!(e.stdout, "<>&");
     assert!(r.content[1].text.starts_with(r#"{"stdout":"\u003c\u003e\u0026","stderr":"","exit_code":0,"status":"completed","duration_ms":"#));
 }
+
+#[tokio::test]
+async fn dropping_bash_future_kills_process_group() {
+    use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+    let dir = tempfile::tempdir().unwrap();
+    let s = server(dir.path());
+    let pid_file = dir.path().join("leader.pid");
+    let child_file = dir.path().join("child.pid");
+    let cmd = format!(
+        "sleep 60 & echo $! > '{}'; echo $$ > '{}'; wait",
+        child_file.display(),
+        pid_file.display()
+    );
+    let tool = s.registry.get("bash").unwrap();
+    let mut future = Box::pin(tool.handle(
+        CancellationToken::new(),
+        json!({"command": cmd, "timeout": 60}),
+    ));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                _ = &mut future => panic!("bash exited before pid files appeared"),
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {
+                    if pid_file.exists() && child_file.exists() {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let leader: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let child: i32 = std::fs::read_to_string(&child_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    drop(future);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let leader_gone = matches!(kill(Pid::from_raw(leader), None), Err(Errno::ESRCH));
+            let child_gone = matches!(kill(Pid::from_raw(child), None), Err(Errno::ESRCH));
+            if leader_gone && child_gone {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("process group survived future drop");
+}
