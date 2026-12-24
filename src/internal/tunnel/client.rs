@@ -131,6 +131,8 @@ pub fn new_client(
         last_pong_time: std::sync::Mutex::new(Instant::now()),
         flow_control: super::flow::FlowControl::default(),
         local_ws_queues: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+        inflight_http: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+        opening_ws: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         inbound_frames: std::sync::atomic::AtomicU64::new(0),
         skip_reconnect_backoff: std::sync::atomic::AtomicBool::new(false),
         wall_clock: Arc::new(std::time::SystemTime::now),
@@ -402,31 +404,118 @@ impl Client {
         match request.payload {
             Some(tunnel_request::Payload::HttpRequest(request)) => {
                 let client = Arc::clone(self);
+                let request_cancellation = Arc::new(cancellation.child_token());
+                let request_id = request.request_id.clone();
+                // 在 spawn 之前打开流控窗口并登记取消令牌，避免先到达的 WindowUpdate / HttpCancel 丢失。
+                self.flow_control.open(&request_id);
+                if !request_id.is_empty() {
+                    self.inflight_http
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .insert(request_id.clone(), Arc::clone(&request_cancellation));
+                }
                 tokio::spawn(async move {
-                    client.handle_http_request(cancellation, Ok(request)).await;
+                    let _guard = InflightHttpGuard {
+                        client: Arc::clone(&client),
+                        request_id,
+                        token: Arc::clone(&request_cancellation),
+                    };
+                    client
+                        .handle_http_request((*request_cancellation).clone(), Ok(request))
+                        .await;
                 });
             }
             Some(tunnel_request::Payload::HttpCancel(cancel)) => {
+                let inflight = self
+                    .inflight_http
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(&cancel.request_id)
+                    .cloned();
+                if let Some(token) = inflight {
+                    token.cancel();
+                }
                 self.flow_control.close(&cancel.request_id);
                 self.handle_http_cancel(Ok(cancel));
             }
             Some(tunnel_request::Payload::WsOpen(request)) => {
                 let client = Arc::clone(self);
+                let tunnel_id = request.tunnel_id.clone();
+                let opening_token = Arc::new(());
+                // 在 spawn 之前打开流控窗口并登记握手状态，避免先到达的 WindowUpdate / WsMessage / WsClose 乱序或丢失。
+                self.flow_control.open(&tunnel_id);
+                self.opening_ws
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(
+                        tunnel_id.clone(),
+                        super::types::OpeningWsState::new(Arc::clone(&opening_token)),
+                    );
                 tokio::spawn(async move {
-                    client.handle_ws_open(cancellation, Ok(request)).await;
+                    let mut guard = OpeningWsGuard {
+                        client: Arc::clone(&client),
+                        tunnel_id: tunnel_id.clone(),
+                        token: Arc::clone(&opening_token),
+                        finished: false,
+                    };
+                    let opened = client
+                        .handle_ws_open(cancellation.clone(), Ok(request))
+                        .await;
+                    guard.finished = true;
+                    client
+                        .finish_ws_open(&cancellation, &tunnel_id, &opening_token, opened)
+                        .await;
                 });
             }
             Some(tunnel_request::Payload::WsMessage(message)) => {
-                if self.flow_control.is_enabled() {
-                    self.enqueue_local_ws_message(&cancellation, message);
-                } else {
-                    self.handle_ws_message(&cancellation, Ok(message)).await;
+                let deferred = {
+                    let mut opening = self
+                        .opening_ws
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    match opening.get_mut(&message.tunnel_id) {
+                        Some(state) => {
+                            if state.events.len() < MAX_OPENING_WS_EVENTS {
+                                state
+                                    .events
+                                    .push(super::types::OpeningWsEvent::Message(message.clone()));
+                            } else {
+                                state.overflowed = true;
+                            }
+                            true
+                        }
+                        None => false,
+                    }
+                };
+                if !deferred {
+                    if self.flow_control.is_enabled() {
+                        self.enqueue_local_ws_message(&cancellation, message);
+                    } else {
+                        self.handle_ws_message(&cancellation, Ok(message)).await;
+                    }
                 }
             }
             Some(tunnel_request::Payload::WsClose(message)) => {
-                self.flow_control.close(&message.tunnel_id);
-                if !self.enqueue_local_ws_close(message.clone()) {
-                    self.handle_ws_close(&cancellation, Ok(message)).await;
+                let deferred = {
+                    let mut opening = self
+                        .opening_ws
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    match opening.get_mut(&message.tunnel_id) {
+                        Some(state) => {
+                            state
+                                .events
+                                .push(super::types::OpeningWsEvent::Close(message.clone()));
+                            true
+                        }
+                        None => false,
+                    }
+                };
+                if !deferred {
+                    self.flow_control.close(&message.tunnel_id);
+                    if !self.enqueue_local_ws_close(message.clone()) {
+                        self.handle_ws_close(&cancellation, Ok(message)).await;
+                    }
                 }
             }
             Some(tunnel_request::Payload::WindowUpdate(update)) => {
@@ -459,11 +548,9 @@ impl Client {
             client: Arc::clone(self),
             request_id: request.request_id.clone(),
         });
-        self.flow_control.open(&request.request_id);
-        let _flow_guard = FlowStreamGuard {
-            client: self,
-            stream_id: request.request_id.clone(),
-        };
+        if cancellation.is_cancelled() {
+            return;
+        }
         if let Some(registry) = &self.action_registry
             && request.port == 0
             && request.path.starts_with("/__control/")
@@ -514,24 +601,117 @@ impl Client {
         tracing::info!("request_id" = ?(cancel.request_id), "{}", "http_tunnel_request_cancelled");
     }
 
-    /// 建立一条后端请求的本地 WebSocket tunnel；转换失败拥有独立的运行时日志事件。
+    /// 本地握手结束后结算期间暂存的事件：仅匹配当前实例令牌时摘除登记，
+    /// 握手成功时循环按序排空并回放消息与关闭请求，失败或超限时关闭流。
+    async fn finish_ws_open(
+        self: &Arc<Self>,
+        cancellation: &CancellationToken,
+        tunnel_id: &str,
+        token: &Arc<()>,
+        opened: bool,
+    ) {
+        if !opened {
+            let removed = {
+                let mut opening = self
+                    .opening_ws
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if opening
+                    .get(tunnel_id)
+                    .is_some_and(|entry| Arc::ptr_eq(&entry.token, token))
+                {
+                    opening.remove(tunnel_id).is_some()
+                } else {
+                    false
+                }
+            };
+            if removed {
+                self.flow_control.close(tunnel_id);
+            }
+            return;
+        }
+        loop {
+            let batch = {
+                let mut opening = self
+                    .opening_ws
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let Some(entry) = opening.get_mut(tunnel_id) else {
+                    return;
+                };
+                if !Arc::ptr_eq(&entry.token, token) {
+                    return;
+                }
+                if entry.overflowed {
+                    opening.remove(tunnel_id);
+                    Err(())
+                } else if entry.events.is_empty() {
+                    opening.remove(tunnel_id);
+                    return;
+                } else {
+                    let events = std::mem::take(&mut entry.events);
+                    let has_close = events
+                        .iter()
+                        .any(|event| matches!(event, super::types::OpeningWsEvent::Close(_)));
+                    if has_close {
+                        opening.remove(tunnel_id);
+                    }
+                    Ok(events)
+                }
+            };
+            let events = match batch {
+                Ok(events) => events,
+                Err(()) => {
+                    let close = WsTunnelClose {
+                        tunnel_id: tunnel_id.to_owned(),
+                        code: 1008,
+                        reason: "opening queue exceeded".to_owned(),
+                    };
+                    self.flow_control.close(tunnel_id);
+                    if !self.enqueue_local_ws_close(close.clone()) {
+                        self.handle_ws_close(cancellation, Ok(close)).await;
+                    }
+                    return;
+                }
+            };
+            for event in events {
+                match event {
+                    super::types::OpeningWsEvent::Message(message) => {
+                        if self.flow_control.is_enabled() {
+                            self.enqueue_local_ws_message(cancellation, message);
+                        } else {
+                            self.handle_ws_message(cancellation, Ok(message)).await;
+                        }
+                    }
+                    super::types::OpeningWsEvent::Close(close) => {
+                        self.flow_control.close(tunnel_id);
+                        if !self.enqueue_local_ws_close(close.clone()) {
+                            self.handle_ws_close(cancellation, Ok(close)).await;
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// 建立一条后端请求的本地 WebSocket tunnel；返回握手是否成功。
     async fn handle_ws_open(
         self: &Arc<Self>,
         cancellation: CancellationToken,
         request: Result<WsTunnelOpen, TunnelError>,
-    ) {
+    ) -> bool {
         let request = match request {
             Ok(request) => request,
             Err(error) => {
                 tracing::error!("error" = ?(error.to_string()), "{}", "ws_tunnel_open_invalid");
-                return;
+                return false;
             }
         };
         let sender: Arc<dyn WsResponseSender> = Arc::new(ClientWsResponseSender {
             client: Arc::clone(self),
             tunnel_id: request.tunnel_id.clone(),
         });
-        self.flow_control.open(&request.tunnel_id);
         let Some(handler) = &self.ws_handler else {
             let _ = sender
                 .send_error(WsTunnelError {
@@ -539,14 +719,16 @@ impl Client {
                     error_message: "websocket handler is not configured".to_owned(),
                 })
                 .await;
-            return;
+            return false;
         };
         if let Err(error) = handler
             .open_tunnel(cancellation, request.clone(), sender)
             .await
         {
             tracing::error!("tunnel_id" = ?(request.tunnel_id), "error" = ?(error.to_string()), "{}", "ws_tunnel_open_failed");
+            return false;
         }
+        true
     }
 
     ///
@@ -843,18 +1025,83 @@ impl WsResponseSender for ClientWsResponseSender {
     }
 }
 
-/// HTTP 请求处理结束时释放该请求的流控额度。
-struct FlowStreamGuard<'client> {
-    /// 持有额度表的客户端。
-    client: &'client Client,
-    /// 需要释放的 request ID。
-    stream_id: String,
+/// 握手阶段每个 WebSocket tunnel 允许暂存的最大事件数。
+const MAX_OPENING_WS_EVENTS: usize = 1024;
+
+/// HTTP 请求结束（含 panic 展开）时按令牌身份移除取消登记并释放流控额度。
+struct InflightHttpGuard {
+    /// 持有登记表与流控表的客户端。
+    client: Arc<Client>,
+    /// 对应的 request ID。
+    request_id: String,
+    /// 本次请求专属取消令牌，用于避免误删同 ID 新请求的登记。
+    token: Arc<CancellationToken>,
 }
 
-impl Drop for FlowStreamGuard<'_> {
-    /// 请求结束（含 panic 展开）时关闭该流的额度。
+impl Drop for InflightHttpGuard {
+    /// 仅当登记表项仍属于本请求实例时清理登记和流控额度。
     fn drop(&mut self) {
-        self.client.flow_control.close(&self.stream_id);
+        if self.request_id.is_empty() {
+            self.client.flow_control.close(&self.request_id);
+            return;
+        }
+        let removed = {
+            let mut inflight = self
+                .client
+                .inflight_http
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if inflight
+                .get(&self.request_id)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.token))
+            {
+                inflight.remove(&self.request_id).is_some()
+            } else {
+                false
+            }
+        };
+        if removed {
+            self.client.flow_control.close(&self.request_id);
+        }
+    }
+}
+
+/// WebSocket 握手任务异常退出时按实例令牌清理暂存登记与流控额度。
+struct OpeningWsGuard {
+    /// 持有登记表与流控表的客户端。
+    client: Arc<Client>,
+    /// 对应的 tunnel ID。
+    tunnel_id: String,
+    /// 本次握手专属实例令牌。
+    token: Arc<()>,
+    /// 正常进入 `finish_ws_open` 后置为 `true`。
+    finished: bool,
+}
+
+impl Drop for OpeningWsGuard {
+    /// 若握手任务在 `finish_ws_open` 前展开退出，释放对应登记与流控额度。
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let removed = {
+            let mut opening = self
+                .client
+                .opening_ws
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if opening
+                .get(&self.tunnel_id)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.token, &self.token))
+            {
+                opening.remove(&self.tunnel_id).is_some()
+            } else {
+                false
+            }
+        };
+        if removed {
+            self.client.flow_control.close(&self.tunnel_id);
+        }
     }
 }
 

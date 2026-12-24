@@ -11,7 +11,7 @@ use std::{
 };
 
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 use fs2::FileExt;
 use thiserror::Error;
@@ -136,7 +136,19 @@ impl FileLockGuard {
 
     /// 执行幂等的解锁、关闭和删除流程。
     fn release_inner(&mut self) {
+        let mut remove_path = true;
         if let Some(file) = self.file.take() {
+            #[cfg(unix)]
+            {
+                if let (Ok(fd_meta), Ok(path_meta)) =
+                    (file.metadata(), std::fs::symlink_metadata(&self.path))
+                {
+                    remove_path =
+                        fd_meta.dev() == path_meta.dev() && fd_meta.ino() == path_meta.ino();
+                } else {
+                    remove_path = false;
+                }
+            }
             if let Err(error) = FileExt::unlock(&file) {
                 self.log_unlock_error(&error);
             }
@@ -148,10 +160,12 @@ impl FileLockGuard {
             }
         }
 
-        match std::fs::remove_file(&self.path) {
-            Ok(()) => self.log_released(),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => self.log_remove_error(&error),
+        if remove_path {
+            match std::fs::remove_file(&self.path) {
+                Ok(()) => self.log_released(),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => self.log_remove_error(&error),
+            }
         }
     }
 
@@ -267,28 +281,65 @@ pub fn acquire_lock(session_id: &str) -> Result<FileLockGuard, LockError> {
     })
 }
 
-/// 打开指定路径并执行非阻塞排他 `flock`。
+/// 打开指定路径（拒绝符号链接）并执行非阻塞排他 `flock`，确认 inode 未在 unlink 竞态中被替换。
 fn acquire_path(path: PathBuf) -> Result<File, AcquirePathError> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true);
-    #[cfg(unix)]
-    options.mode(0o644);
+    const MAX_ATTEMPTS: usize = 8;
+    for attempt in 0..MAX_ATTEMPTS {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true);
+        #[cfg(unix)]
+        options.mode(0o644).custom_flags(libc::O_NOFOLLOW);
 
-    let file = options
-        .open(&path)
-        .map_err(|source| AcquirePathError::Open {
-            path: path.clone(),
-            source,
-        })?;
+        let file = options
+            .open(&path)
+            .map_err(|source| AcquirePathError::Open {
+                path: path.clone(),
+                source,
+            })?;
 
-    if let Err(source) = file.try_lock_exclusive() {
-        if source.kind() == io::ErrorKind::WouldBlock {
-            return Err(AcquirePathError::AlreadyHeld { path });
+        if let Err(source) = file.try_lock_exclusive() {
+            if source.kind() == io::ErrorKind::WouldBlock {
+                return Err(AcquirePathError::AlreadyHeld { path });
+            }
+            return Err(AcquirePathError::Acquire { path, source });
         }
-        return Err(AcquirePathError::Acquire { path, source });
+
+        #[cfg(unix)]
+        {
+            let fd_meta = file
+                .metadata()
+                .map_err(|source| AcquirePathError::Acquire {
+                    path: path.clone(),
+                    source,
+                })?;
+            let path_meta = match std::fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(source) if source.kind() == io::ErrorKind::NotFound => {
+                    let _ = FileExt::unlock(&file);
+                    if attempt + 1 == MAX_ATTEMPTS {
+                        return Err(AcquirePathError::AlreadyHeld { path });
+                    }
+                    continue;
+                }
+                Err(source) => {
+                    let _ = FileExt::unlock(&file);
+                    return Err(AcquirePathError::Acquire { path, source });
+                }
+            };
+            if fd_meta.dev() == path_meta.dev() && fd_meta.ino() == path_meta.ino() {
+                return Ok(file);
+            }
+            let _ = FileExt::unlock(&file);
+            if attempt + 1 == MAX_ATTEMPTS {
+                return Err(AcquirePathError::AlreadyHeld { path });
+            }
+            continue;
+        }
+        #[cfg(not(unix))]
+        return Ok(file);
     }
 
-    Ok(file)
+    Err(AcquirePathError::AlreadyHeld { path })
 }
 
 /// 构造 session 锁文件的临时目录路径。

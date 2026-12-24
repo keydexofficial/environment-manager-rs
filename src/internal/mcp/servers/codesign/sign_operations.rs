@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use crate::internal::{
     config::Source,
     mcp::{McpError, McpResult},
-    util::{claude_code_version, version},
+    util::{claude_code_version, escape_path_segment, version},
 };
 
 use super::{
@@ -53,18 +53,19 @@ impl CodeSignMCPServer {
             ));
         }
 
+        let escaped_session_id = escape_path_segment(&session_id);
         let endpoint = if self
             .startup_context
             .as_deref()
             .is_some_and(|context| context.use_code_sessions)
         {
             format!(
-                "{}/v1/code/sessions/{session_id}/sign-commit",
+                "{}/v1/code/sessions/{escaped_session_id}/sign-commit",
                 self.signing_server_url
             )
         } else {
             format!(
-                "{}/v1/session_ingress/sources/sign-commit/{session_id}",
+                "{}/v1/session_ingress/sources/sign-commit/{escaped_session_id}",
                 self.signing_server_url
             )
         };
@@ -74,7 +75,13 @@ impl CodeSignMCPServer {
             git_object_format: request.git_object_format.clone(),
         };
 
-        let client = reqwest::Client::new();
+        const MAX_SIGN_RESPONSE_BYTES: usize = 1024 * 1024;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|error| McpError::message(format!("failed to build HTTP client: {error}")))?;
         let mut builder = client
             .post(&endpoint)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -110,14 +117,33 @@ impl CodeSignMCPServer {
                 )));
             }
         };
+        let mut response = response;
         let status = response.status();
         let response_body = tokio::select! {
             _ = cancellation.cancelled() => {
                 return Err(McpError::message("failed to read response: operation cancelled"));
             }
-            result = response.bytes() => result.map_err(|error| {
-                McpError::message(format!("failed to read response: {error}"))
-            })?,
+            result = tokio::time::timeout(Duration::from_secs(30), async {
+                let mut body = Vec::new();
+                while let Some(chunk) = response.chunk().await.map_err(std::io::Error::other)? {
+                    if body.len().saturating_add(chunk.len()) > MAX_SIGN_RESPONSE_BYTES {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "signing response exceeds 1 MiB limit",
+                        ));
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                Ok::<Vec<u8>, std::io::Error>(body)
+            }) => match result {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(error)) => {
+                    return Err(McpError::message(format!("failed to read response: {error}")));
+                }
+                Err(_) => {
+                    return Err(McpError::message("failed to read response: timeout"));
+                }
+            },
         };
         if status != reqwest::StatusCode::OK {
             tracing::error!("status_code" = ?(status.as_u16()), "response_body" = ?(String::from_utf8_lossy(&response_body)), "{}", "Remote signing server returned error");

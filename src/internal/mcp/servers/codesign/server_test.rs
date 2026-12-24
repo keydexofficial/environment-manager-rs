@@ -178,7 +178,7 @@ async fn test_configure_server_resolves_signing_server_url() {
     )
     .await
     .expect("使用 API base URL 配置");
-    assert_eq!(server.signing_server_url(), "http://api.example.test");
+    assert_eq!(server.signing_server_url(), "https://api.example.test");
     assert_eq!(server.working_dir, Path::new("/workspace"));
     assert_eq!(
         server

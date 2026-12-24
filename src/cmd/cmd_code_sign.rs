@@ -309,8 +309,14 @@ async fn request_signature(
     ingress_token: &str,
     request: RemoteSignRequest,
 ) -> Result<String, String> {
+    const MAX_SIGN_RESPONSE_BYTES: usize = 1024 * 1024;
     let endpoint = context.endpoint()?;
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|error| format!("failed to build HTTP client: {error}"))?;
     let mut request_builder = client
         .post(&endpoint)
         .header(CONTENT_TYPE, "application/json")
@@ -321,15 +327,27 @@ async fn request_signature(
     if let Some(claude_version) = claude_code_version().filter(|value| !value.is_empty()) {
         request_builder = request_builder.header("x-claude-code-version", claude_version);
     }
-    let response = tokio::time::timeout(Duration::from_secs(30), request_builder.send())
+    let mut response = tokio::time::timeout(Duration::from_secs(30), request_builder.send())
         .await
         .map_err(|_| "failed to call signing server: response header timeout".to_owned())?
         .map_err(|error| format!("failed to call signing server: {error}"))?;
     let status = response.status();
-    let response_body = response
-        .bytes()
-        .await
-        .map_err(|error| format!("failed to read signing response: {error}"))?;
+    let response_body = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| format!("failed to read signing response: {error}"))?
+        {
+            if body.len().saturating_add(chunk.len()) > MAX_SIGN_RESPONSE_BYTES {
+                return Err("failed to read signing response: exceeds 1 MiB limit".to_owned());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
+    })
+    .await
+    .map_err(|_| "failed to read signing response: timeout".to_owned())??;
     if status != reqwest::StatusCode::OK {
         return Err(format!(
             "signing server returned status {}: {}",

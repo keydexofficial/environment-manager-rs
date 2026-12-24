@@ -786,13 +786,16 @@ fn sort_json_object_keys(value: &mut Value) {
     }
 }
 
-/// 创建或截断文件，并应用指定 Unix mode。
+/// 创建或截断普通文件（拒绝符号链接），并显式收敛到指定 Unix mode。
 fn write_file_with_mode(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
     let mut file = OpenOptions::new()
         .create(true)
         .truncate(true)
         .write(true)
         .mode(mode)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)?;
+    file.set_permissions(std::fs::Permissions::from_mode(mode))?;
     file.write_all(bytes)
 }

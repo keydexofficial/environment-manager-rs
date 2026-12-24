@@ -8,7 +8,10 @@ use reqwest::Method;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use crate::internal::mcp::{McpError, McpResult};
+use crate::internal::{
+    mcp::{McpError, McpResult},
+    util::escape_path_segment,
+};
 
 use super::{Client, MigrationResponse, QueryErrorResponse, TypesResponse};
 
@@ -27,7 +30,10 @@ impl Client {
     ) -> McpResult<()> {
         let body = serde_json::to_string(&json!({"name": name, "query": sql}))
             .map_err(|error| McpError::message(format!("serialize migration: {error}")))?;
-        let path = format!("/projects/{}/database/migrations", self.project_ref);
+        let path = format!(
+            "/projects/{}/database/migrations",
+            escape_path_segment(&self.project_ref)
+        );
         self.do_request(cancellation, Method::POST, &path, &body)
             .await
             .map_err(|error| McpError::message(format!("apply migration: {error}")))?;
@@ -42,7 +48,10 @@ impl Client {
     ) -> McpResult<String> {
         let body = serde_json::to_string(&json!({"query": sql}))
             .map_err(|error| McpError::message(format!("serialize query: {error}")))?;
-        let path = format!("/projects/{}/database/query", self.project_ref);
+        let path = format!(
+            "/projects/{}/database/query",
+            escape_path_segment(&self.project_ref)
+        );
         self.do_request(cancellation, Method::POST, &path, &body)
             .await
             .map_err(|error| McpError::message(format!("run query: {error}")))
@@ -53,7 +62,10 @@ impl Client {
         &self,
         cancellation: &CancellationToken,
     ) -> McpResult<Vec<MigrationResponse>> {
-        let path = format!("/projects/{}/database/migrations", self.project_ref);
+        let path = format!(
+            "/projects/{}/database/migrations",
+            escape_path_segment(&self.project_ref)
+        );
         let body = self
             .do_request(cancellation, Method::GET, &path, "")
             .await
@@ -64,7 +76,10 @@ impl Client {
 
     /// GET 当前 schema 的 TypeScript types。
     pub async fn generate_types(&self, cancellation: &CancellationToken) -> McpResult<String> {
-        let path = format!("/projects/{}/types/typescript", self.project_ref);
+        let path = format!(
+            "/projects/{}/types/typescript",
+            escape_path_segment(&self.project_ref)
+        );
         let body = self
             .do_request(cancellation, Method::GET, &path, "")
             .await

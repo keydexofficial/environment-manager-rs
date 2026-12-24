@@ -4,12 +4,24 @@ use crate::util;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{DynamicImage, ImageFormat, ImageReader};
 use std::{
-    io::{Read, Seek, SeekFrom},
+    io::{Cursor, Read, Seek, SeekFrom},
     path::Path,
 };
-use tokio::fs;
+use tokio::{
+    fs,
+    io::{AsyncReadExt, AsyncSeekExt},
+};
 use tokio_util::io::SyncIoBridge;
 const BUDGET: usize = 5 << 20;
+const MAX_IMAGE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// 构造统一的图片解码尺寸与内存分配上限。
+fn image_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(32_768);
+    limits.max_image_height = Some(32_768);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    limits
+}
 /// 根据实际解码格式确定 MIME 类型。
 fn media(format: ImageFormat) -> &'static str {
     match format {
@@ -58,7 +70,14 @@ pub async fn read(path: &Path) -> ToolResult {
             path.display()
         ));
     }
-    let file = match fs::File::open(path).await {
+    if info.len() > MAX_IMAGE_FILE_BYTES {
+        return ToolResult::error(format!(
+            "failed to prepare image file: file size {} exceeds maximum {} bytes",
+            info.len(),
+            MAX_IMAGE_FILE_BYTES
+        ));
+    }
+    let mut file = match fs::File::open(path).await {
         Ok(file) => file,
         Err(e) => {
             return ToolResult::error(format!(
@@ -67,7 +86,16 @@ pub async fn read(path: &Path) -> ToolResult {
             ));
         }
     };
-    let reader = ImageReader::new(std::io::BufReader::new(SyncIoBridge::new(file)));
+    let inspect_file = match file.try_clone().await {
+        Ok(clone) => clone,
+        Err(e) => {
+            return ToolResult::error(format!(
+                "failed to prepare image file: clone image file: {}",
+                util::io_error("open", path, &e)
+            ));
+        }
+    };
+    let reader = ImageReader::new(std::io::BufReader::new(SyncIoBridge::new(inspect_file)));
     let owned_path = path.to_owned();
     let image_size = info.len();
     let (format, w, h) =
@@ -78,15 +106,30 @@ pub async fn read(path: &Path) -> ToolResult {
             Ok(Err(result)) => return result,
             Err(e) => return ToolResult::error(e.to_string()),
         };
-    let raw = match fs::read(path).await {
-        Ok(raw) => raw,
-        Err(e) => {
-            return ToolResult::error(format!(
-                "failed to prepare image file: read image file: {}",
-                util::io_error("open", path, &e)
-            ));
-        }
-    };
+    if let Err(e) = file.seek(SeekFrom::Start(0)).await {
+        return ToolResult::error(format!(
+            "failed to prepare image file: seek image file: {}",
+            util::io_error("seek", path, &e)
+        ));
+    }
+    let mut raw = Vec::new();
+    if let Err(e) = file
+        .take(MAX_IMAGE_FILE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .await
+    {
+        return ToolResult::error(format!(
+            "failed to prepare image file: read image file: {}",
+            util::io_error("read", path, &e)
+        ));
+    }
+    if raw.len() as u64 > MAX_IMAGE_FILE_BYTES {
+        return ToolResult::error(format!(
+            "failed to prepare image file: file size exceeds maximum {} bytes",
+            MAX_IMAGE_FILE_BYTES
+        ));
+    }
+    let image_size = raw.len() as u64;
     let path = path.to_owned();
     tokio::task::spawn_blocking(move || prepare_read(&path, image_size, raw, format, w, h))
         .await
@@ -106,7 +149,7 @@ fn inspect_image(
             )));
         }
     };
-    reader.no_limits();
+    reader.limits(image_limits());
     let Some(format) = reader.format() else {
         return Err(ToolResult::error(
             "failed to prepare image file: invalid or unsupported image data: image: unknown format",
@@ -138,7 +181,7 @@ fn inspect_image(
         )));
     }
     let mut reader = ImageReader::with_format(input, format);
-    reader.no_limits();
+    reader.limits(image_limits());
     if format == ImageFormat::Png && bytes >= 29 {
         let width = i32::from_be_bytes(header[16..20].try_into().unwrap());
         let height = i32::from_be_bytes(header[20..24].try_into().unwrap());
@@ -209,7 +252,9 @@ fn prepare_read(
         } else if format == ImageFormat::WebP {
             super::webp_decode::decode(&raw)
         } else {
-            image::load_from_memory_with_format(&raw, format).map_err(|e| decode_error(format, &e))
+            let mut reader = ImageReader::with_format(Cursor::new(&raw), format);
+            reader.limits(image_limits());
+            reader.decode().map_err(|e| decode_error(format, &e))
         } {
             Ok(v) => v,
             Err(e) => {

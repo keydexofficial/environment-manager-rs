@@ -1,7 +1,7 @@
 //! code-sign registration 与启动配置解析。
 //!
-//! `SIGNING_SERVER_URL` 非空时原样优先；否则使用 startup API base URL，缺少 scheme
-//! 时补 `http://`，并移除所有尾随 `/`。
+//! `SIGNING_SERVER_URL` 非空时优先（仍补齐缺失 scheme 并去尾 `/`）；否则使用 startup API
+//! base URL，缺少 scheme 时补 `https://`，并移除所有尾随 `/`。
 
 use std::{
     path::PathBuf,
@@ -61,6 +61,12 @@ pub async fn configure_server(
 ) -> McpResult<Arc<CodeSignMCPServer>> {
     let signing_server_url = match std::env::var("SIGNING_SERVER_URL") {
         Ok(value) if !value.is_empty() => {
+            let value = if value.starts_with("http://") || value.starts_with("https://") {
+                value
+            } else {
+                format!("https://{value}")
+            };
+            let value = value.trim_end_matches('/').to_owned();
             tracing::info!("url" = ?(&value), "{}", "Using signing server URL from environment");
             value
         }
@@ -78,7 +84,7 @@ pub async fn configure_server(
                 if api_base_url.starts_with("http://") || api_base_url.starts_with("https://") {
                     api_base_url.to_owned()
                 } else {
-                    format!("http://{api_base_url}")
+                    format!("https://{api_base_url}")
                 };
             let value = value.trim_end_matches('/').to_owned();
             tracing::info!("url" = ?(&value), "{}", "Using API base URL for code signing");

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::config::{Source, StartupContext};
+use crate::internal::util::escape_path_segment;
 
 /// Claude 子进程携带的 CodeSign 上下文环境变量。
 pub const CONTEXT_ENV: &str = "ENVIRONMENT_MANAGER_CODESIGN_CONTEXT";
@@ -86,15 +87,16 @@ impl CodeSignContext {
         if self.signing_server_url.is_empty() {
             return Err("signing server URL is required for code signing API".to_owned());
         }
+        let escaped_session_id = escape_path_segment(&self.session_id);
         if self.use_code_sessions {
             Ok(format!(
                 "{}/v1/code/sessions/{}/sign-commit",
-                self.signing_server_url, self.session_id
+                self.signing_server_url, escaped_session_id
             ))
         } else {
             Ok(format!(
                 "{}/v1/session_ingress/sources/sign-commit/{}",
-                self.signing_server_url, self.session_id
+                self.signing_server_url, escaped_session_id
             ))
         }
     }
@@ -119,7 +121,7 @@ pub fn sanitize_source(source: &Source) -> Value {
     }
 }
 
-/// 保持已有签名 URL 规则：显式 scheme 原样保留，否则补本地兼容的 `http://`。
+/// 规范化签名服务 URL：显式 scheme 原样保留，缺失 scheme 时默认补 `https://`。
 fn normalize_server_url(value: &str) -> String {
     if value.is_empty() {
         return String::new();
@@ -127,7 +129,7 @@ fn normalize_server_url(value: &str) -> String {
     let value = if value.starts_with("http://") || value.starts_with("https://") {
         value.to_owned()
     } else {
-        format!("http://{value}")
+        format!("https://{value}")
     };
     value.trim_end_matches('/').to_owned()
 }

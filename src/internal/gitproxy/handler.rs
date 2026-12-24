@@ -242,6 +242,7 @@ impl Handler {
 /// 重放到 Location 指向的其他 host。TLS 使用 Cargo 已启用的 rustls 栈。
 const MAX_ERROR_BODY_BYTES: usize = 1024 * 1024;
 
+/// 剥离 HTTP 逐跳头及 `Connection` 头部动态声明的字段。
 fn strip_hop_by_hop_headers(headers: &mut HeaderMap) {
     let extra: Vec<reqwest::header::HeaderName> = headers
         .get_all(reqwest::header::CONNECTION)
@@ -267,6 +268,7 @@ fn strip_hop_by_hop_headers(headers: &mut HeaderMap) {
     }
 }
 
+/// 有上限地读取上游错误响应体，避免无界分配。
 async fn read_limited_error_body(
     mut response: reqwest::Response,
     limit: usize,
@@ -288,6 +290,7 @@ async fn read_limited_error_body(
     Ok(body)
 }
 
+/// 构造禁用重定向并带连接/读取超时的 HTTP 客户端。
 pub(super) fn new_http_client() -> GitProxyResult<reqwest::Client> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())

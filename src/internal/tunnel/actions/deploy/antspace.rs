@@ -273,6 +273,7 @@ impl AntspaceClient {
     }
 }
 
+/// 拒绝符号链接并按上限读取普通文件内容。
 fn read_regular_file_limited(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
     use std::os::unix::fs::OpenOptionsExt as _;

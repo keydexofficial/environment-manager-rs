@@ -13,7 +13,9 @@ use tokio_util::sync::CancellationToken;
 use super::{
     OrchestratorError, OrchestratorResult, Poller, PollerInterface, RawWork, WorkResponse,
 };
-use crate::internal::util::{claude_code_version, duration_nanoseconds, version};
+use crate::internal::util::{
+    claude_code_version, duration_nanoseconds, escape_path_segment, version,
+};
 
 const ENVIRONMENTS_BETA: &str = "environments-2025-11-01";
 const POLL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -67,7 +69,8 @@ impl Poller {
 
         let mut poll_url = format!(
             "{}/v1/environments/{}/work/poll",
-            self.api_base_url, self.environment_id
+            self.api_base_url,
+            escape_path_segment(&self.environment_id)
         );
         if self.reclaim_older_than_ms > 0 {
             poll_url.push_str(&format!(

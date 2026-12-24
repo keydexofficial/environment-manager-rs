@@ -199,9 +199,17 @@ impl LeaseManager {
         }
 
         if let Err(error) = self.send_heartbeat().await {
-            let mut state = self.write_state();
-            if state.lifecycle == Lifecycle::Starting {
-                state.lifecycle = Lifecycle::Created;
+            let stopped_while_starting = {
+                let mut state = self.write_state();
+                if state.lifecycle == Lifecycle::Starting {
+                    state.lifecycle = Lifecycle::Created;
+                    false
+                } else {
+                    true
+                }
+            };
+            if stopped_while_starting {
+                self.inner.heartbeat_loop_exited.cancel();
             }
             return Err(LeaseManagerError::InitialHeartbeat(error));
         }

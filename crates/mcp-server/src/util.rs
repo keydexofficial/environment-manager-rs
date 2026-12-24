@@ -154,6 +154,44 @@ pub fn size(n: usize) -> String {
         format!("{:.1}", n as f64 / d).trim_end_matches(".0")
     )
 }
+/// 同步确保工具输出目录存在、不是符号链接、归当前用户所有且权限为 0700。
+fn ensure_output_dir_sync() -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+    let check_dir = |meta: std::fs::Metadata| -> io::Result<()> {
+        if !meta.file_type().is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "output directory is not a regular directory",
+            ));
+        }
+        // SAFETY: geteuid 无参数、无内存安全前置条件，总是返回当前进程有效 UID。
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "output directory is owned by another user",
+            ));
+        }
+        std::fs::set_permissions(OUTPUT_DIR, std::fs::Permissions::from_mode(0o700))
+    };
+    match std::fs::symlink_metadata(OUTPUT_DIR) {
+        Ok(meta) => check_dir(meta),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let mut dir_builder = std::fs::DirBuilder::new();
+            dir_builder.recursive(true).mode(0o700);
+            dir_builder.create(OUTPUT_DIR)?;
+            let meta = std::fs::symlink_metadata(OUTPUT_DIR)?;
+            check_dir(meta)
+        }
+        Err(e) => Err(e),
+    }
+}
+/// 异步确保工具输出目录存在、安全且权限为 0700。
+pub(crate) async fn ensure_output_dir() -> io::Result<()> {
+    tokio::task::spawn_blocking(ensure_output_dir_sync)
+        .await
+        .map_err(io::Error::other)?
+}
 /// 超阈值时保留读取分页提示，或将完整输出写入文件。
 pub async fn truncate(text: String, tool: &str) -> String {
     let threshold = match tool {
@@ -172,9 +210,24 @@ pub async fn truncate(text: String, tool: &str) -> String {
         );
     }
     let path = format!("{OUTPUT_DIR}/{tool}_{}.txt", timestamp());
-    if fs::create_dir_all(OUTPUT_DIR).await.is_err()
-        || fs::write(&path, text.as_bytes()).await.is_err()
-    {
+    let path_clone = path.clone();
+    let bytes = text.as_bytes().to_vec();
+    let persisted = tokio::task::spawn_blocking(move || -> io::Result<()> {
+        use std::io::Write as _;
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        ensure_output_dir_sync()?;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path_clone)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        file.write_all(&bytes)
+    })
+    .await;
+    if !matches!(persisted, Ok(Ok(()))) {
         return format!(
             "{}\n\n[Output truncated. Use a narrower path, line range or search pattern.]",
             text.chars().take(threshold).collect::<String>()

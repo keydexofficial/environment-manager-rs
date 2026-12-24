@@ -8,13 +8,17 @@ use tokio::fs;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-/// 运行可取消搜索子进程，必要时退回单线程。
+/// 运行可取消搜索子进程，限制 stdout/stderr 内存缓冲，必要时退回单线程。
 async fn execute(
     work: &Path,
     arguments: &[String],
     path: &Path,
     cancel: CancellationToken,
 ) -> Result<Output, String> {
+    use tokio::io::AsyncReadExt as _;
+    const MAX_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_STDERR_BYTES: usize = 1024 * 1024;
+
     let mut args = arguments.to_vec();
     loop {
         let executable = util::executable("rg").await?;
@@ -22,12 +26,118 @@ async fn execute(
         cmd.args(&args)
             .arg(path)
             .current_dir(work)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
-        let result = tokio::select! {_=cancel.cancelled()=>return Err("signal: killed".into()),v=cmd.output()=>v};
-        let out = result
+        let mut child = cmd
+            .spawn()
             .map_err(|e| format!("fork/exec {}: {}", executable.display(), util::errno(&e)))?;
-        let stderr = crate::util::lossy(&out.stderr);
-        if (stderr.contains("os error 11") || stderr.contains("Resource temporarily unavailable"))
+        let mut stdout_pipe = child.stdout.take().expect("stdout piped");
+        let mut stderr_pipe = child.stderr.take().expect("stderr piped");
+        let mut stdout_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let mut chunk = [0_u8; 32 * 1024];
+            let mut truncated = false;
+            loop {
+                match stdout_pipe.read(&mut chunk).await {
+                    Ok(0) => break Ok::<(Vec<u8>, bool), std::io::Error>((buf, truncated)),
+                    Ok(n) => {
+                        let remaining = MAX_STDOUT_BYTES.saturating_sub(buf.len());
+                        if remaining > 0 {
+                            let take = n.min(remaining);
+                            buf.extend_from_slice(&chunk[..take]);
+                            if take < n {
+                                truncated = true;
+                            }
+                        } else {
+                            truncated = true;
+                        }
+                    }
+                    Err(e) => break Err(e),
+                }
+            }
+        });
+        let mut stderr_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let mut chunk = [0_u8; 8 * 1024];
+            let mut truncated = false;
+            loop {
+                match stderr_pipe.read(&mut chunk).await {
+                    Ok(0) => break Ok::<(Vec<u8>, bool), std::io::Error>((buf, truncated)),
+                    Ok(n) => {
+                        let remaining = MAX_STDERR_BYTES.saturating_sub(buf.len());
+                        if remaining > 0 {
+                            let take = n.min(remaining);
+                            buf.extend_from_slice(&chunk[..take]);
+                            if take < n {
+                                truncated = true;
+                            }
+                        } else {
+                            truncated = true;
+                        }
+                    }
+                    Err(e) => break Err(e),
+                }
+            }
+        });
+        let status = tokio::select! {
+            _ = cancel.cancelled() => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                stdout_task.abort();
+                stderr_task.abort();
+                return Err("signal: killed".into());
+            }
+            v = child.wait() => v.map_err(|e| format!("wait {}: {}", executable.display(), util::errno(&e)))?,
+        };
+        let (stdout_res, stderr_res) = tokio::select! {
+            _ = cancel.cancelled() => {
+                stdout_task.abort();
+                stderr_task.abort();
+                return Err("signal: killed".into());
+            }
+            joined = async { tokio::join!(&mut stdout_task, &mut stderr_task) } => joined,
+        };
+        let (stdout, stdout_truncated) = stdout_res
+            .map_err(|e| format!("join stdout reader {}: {e}", executable.display()))?
+            .map_err(|e| format!("read stdout {}: {}", executable.display(), util::errno(&e)))?;
+        let (stderr, stderr_truncated) = stderr_res
+            .map_err(|e| format!("join stderr reader {}: {e}", executable.display()))?
+            .map_err(|e| format!("read stderr {}: {}", executable.display(), util::errno(&e)))?;
+        if stdout_truncated || stderr_truncated {
+            let mut stderr = stderr;
+            if stderr_truncated && !stderr.ends_with(b"\n") {
+                stderr.push(b'\n');
+            }
+            if stdout_truncated {
+                stderr.extend_from_slice(b"[stdout truncated at 16 MiB]\n");
+            }
+            if stderr_truncated {
+                stderr.extend_from_slice(b"[stderr truncated at 1 MiB]\n");
+            }
+            let out = Output {
+                status,
+                stdout,
+                stderr,
+            };
+            let stderr_text = crate::util::lossy(&out.stderr);
+            if (stderr_text.contains("os error 11")
+                || stderr_text.contains("Resource temporarily unavailable"))
+                && !args.iter().any(|s| s == "-j")
+            {
+                args.extend(["-j".into(), "1".into()]);
+                continue;
+            }
+            return Ok(out);
+        }
+        let out = Output {
+            status,
+            stdout,
+            stderr,
+        };
+        let stderr_text = crate::util::lossy(&out.stderr);
+        if (stderr_text.contains("os error 11")
+            || stderr_text.contains("Resource temporarily unavailable"))
             && !args.iter().any(|s| s == "-j")
         {
             args.extend(["-j".into(), "1".into()]);

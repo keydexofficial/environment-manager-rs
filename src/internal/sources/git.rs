@@ -318,9 +318,10 @@ impl GitHandler<'_> {
         process_result
     }
 
-    /// 根据 custom URL 或 host 标签构造公开 Git URL。
+    /// 根据 custom URL 或 host 标签构造并校验公开 Git URL。
     fn git_url(&self, source: &GitRepositorySource) -> SourcesResult<String> {
         if let Some(url) = source.git_info.url.as_ref().filter(|url| !url.is_empty()) {
+            validate_git_remote_url(url)?;
             return Ok(url.clone());
         }
         match source.git_info.host.as_str() {
@@ -1109,7 +1110,7 @@ impl GitHandler<'_> {
             }
         };
         if let Err(error) =
-            write_file_0644(Path::new("/tmp/post-clone-hook.out"), output.clone()).await
+            write_private_file(Path::new("/tmp/post-clone-hook.out"), output.clone()).await
         {
             tracing::warn!("error" = ?(error.to_string()), "{}", "Failed to write post-clone hook output to file");
         }
@@ -1546,7 +1547,7 @@ impl GitHandler<'_> {
 
         tracing::info!("repo" = ?(&git_source.git_info.repo), "custom_url" = ?(self.sanitize_url(&custom_url)), "{}", "Updating to custom git URL");
 
-        if custom_url.starts_with('-') {
+        if custom_url.starts_with('-') || validate_git_remote_url(&custom_url).is_err() {
             return Err(SourcesError::message("invalid git remote URL"));
         }
         let args = vec![
@@ -1580,7 +1581,7 @@ impl GitHandler<'_> {
                 git_source.git_info.repo
             )));
         }
-        tracing::info!("repo" = ?(&git_source.git_info.repo), "repo_path" = ?(repo_path.to_string_lossy()), "custom_url" = ?(custom_url), "{}", "Successfully updated git remote URL");
+        tracing::info!("repo" = ?(&git_source.git_info.repo), "repo_path" = ?(repo_path.to_string_lossy()), "custom_url" = ?(self.sanitize_url(&custom_url)), "{}", "Successfully updated git remote URL");
         Ok(())
     }
 
@@ -1872,16 +1873,36 @@ async fn run_external_command(
     run_command(command, cancellation, None, None, capture).await
 }
 
-/// 以 create/truncate 和 0644 mode 写文件。
-async fn write_file_0644(path: &Path, contents: Vec<u8>) -> io::Result<()> {
+/// 校验 Git 远端 URL 协议，拒绝 `ext::` 等可执行协议及前导 `-` 注入。
+fn validate_git_remote_url(url: &str) -> SourcesResult<()> {
+    if url.is_empty() || url.starts_with('-') {
+        return Err(SourcesError::message("invalid git remote URL"));
+    }
+    let allowed = url.starts_with("https://")
+        || url.starts_with("http://")
+        || url.starts_with("ssh://")
+        || url.starts_with("git://")
+        || url.starts_with("file://")
+        || (url.starts_with("git@") && !url.contains("::"));
+    if !allowed {
+        return Err(SourcesError::message("unsupported git remote URL scheme"));
+    }
+    Ok(())
+}
+
+/// 拒绝符号链接并以 0600 权限写入文件。
+async fn write_private_file(path: &Path, contents: Vec<u8>) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
     let path = path.to_owned();
     tokio::task::spawn_blocking(move || {
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
-            .mode(0o644)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(path)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         file.write_all(&contents)
     })
     .await

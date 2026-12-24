@@ -403,20 +403,29 @@ impl Manager {
             return Ok(());
         }
         if skip_claude_code {
-            *runtime_tool_calls = Some(
-                super::runtime_tool_calls::RuntimeToolCalls::start(
-                    &claude_config,
-                    cancellation,
-                    agent_proxy.as_ref(),
-                    self.session_config
-                        .as_ref()
-                        .and_then(|session| session.startup_context.as_ref())
-                        .map(|context| context.api_base_url.as_str())
-                        .unwrap_or_default(),
-                    auth_context.get_session_ingress_token(),
-                )
-                .await?,
-            );
+            let api_base_url = self
+                .session_config
+                .as_ref()
+                .and_then(|session| session.startup_context.as_ref())
+                .map(|context| context.api_base_url.as_str())
+                .unwrap_or_default();
+            if api_base_url.is_empty() {
+                tracing::warn!(
+                    "{}",
+                    "Skipping runtime tool calls loop because startup_context api_base_url is empty"
+                );
+            } else {
+                *runtime_tool_calls = Some(
+                    super::runtime_tool_calls::RuntimeToolCalls::start(
+                        &claude_config,
+                        cancellation,
+                        agent_proxy.as_ref(),
+                        api_base_url,
+                        auth_context.get_session_ingress_token(),
+                    )
+                    .await?,
+                );
+            }
         }
 
         if skip_claude_code {

@@ -108,6 +108,10 @@ pub struct Client {
     pub(crate) flow_control: super::flow::FlowControl,
     /// 流控模式下每个本地 WebSocket 的写队列；读循环只入队，不等待本地写入。
     pub(crate) local_ws_queues: Mutex<BTreeMap<String, super::local_ws::LocalWsQueue>>,
+    /// 已在读循环登记、尚在转发中的 HTTP 请求取消令牌；登记发生在 spawn 之前，取消不会丢失。
+    pub(crate) inflight_http: Mutex<BTreeMap<String, Arc<CancellationToken>>>,
+    /// 已收到 ws_open 但本地握手尚未完成的 tunnel；按到达顺序暂存消息与关闭事件。
+    pub(crate) opening_ws: Mutex<BTreeMap<String, OpeningWsState>>,
     /// 收到的入站帧计数（数据帧与 pong），供时钟跳变探测判断连接是否仍然存活。
     pub(crate) inbound_frames: std::sync::atomic::AtomicU64,
     /// 时钟跳变探测失败后置位，使下一次重连跳过退避；读取即清。
@@ -120,6 +124,35 @@ pub struct Client {
     pub(crate) clock_jump_probe_timeout: std::time::Duration,
     /// 流控模式下单次写入的超时；未协商流控时用 `WEBSOCKET_WRITE_TIMEOUT`。
     pub(crate) flow_controlled_write_timeout: std::time::Duration,
+}
+
+/// 等待本地 WebSocket 握手期间按到达顺序暂存的入站事件。
+pub(crate) enum OpeningWsEvent {
+    /// 握手完成前到达的数据帧。
+    Message(super::WsTunnelMessage),
+    /// 握手完成前到达的关闭请求。
+    Close(super::WsTunnelClose),
+}
+
+/// 单个握手中的 WebSocket tunnel 状态与暂存队列。
+pub(crate) struct OpeningWsState {
+    /// 用于区分同 `tunnel_id` 重建后的不同握手实例。
+    pub(crate) token: Arc<()>,
+    /// 握手期间按序暂存的事件。
+    pub(crate) events: Vec<OpeningWsEvent>,
+    /// 暂存队列是否已超过上限。
+    pub(crate) overflowed: bool,
+}
+
+impl OpeningWsState {
+    /// 创建带唯一实例令牌的握手暂存状态。
+    pub(crate) fn new(token: Arc<()>) -> Self {
+        Self {
+            token,
+            events: Vec::new(),
+            overflowed: false,
+        }
+    }
 }
 
 /// HTTP Tunnel 响应适配器；空 request ID 会回填请求侧 ID。

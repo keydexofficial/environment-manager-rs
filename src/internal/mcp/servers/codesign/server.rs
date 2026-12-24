@@ -231,14 +231,17 @@ impl CodeSignMCPServer {
             "port": config.port,
             "bearer_token": config.bearer_token,
         })) {
-            // 新文件以 0600 创建；已有文件只截断，不修改既有权限。
+            // 拒绝符号链接并将既有文件权限收敛为 0600。
             let write_result = (|| -> std::io::Result<()> {
+                use std::os::unix::fs::PermissionsExt as _;
                 let mut file = StdOpenOptions::new()
                     .create(true)
                     .truncate(true)
                     .write(true)
                     .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW)
                     .open(CONFIG_PATH)?;
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
                 file.write_all(&data)
             })();
             if let Err(error) = write_result {

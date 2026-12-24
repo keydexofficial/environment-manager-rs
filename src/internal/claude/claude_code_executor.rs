@@ -478,15 +478,40 @@ impl ClaudeCodeExecutor {
         } else {
             &configuration.path
         };
+        let path_buf = Path::new(path);
+        if !path_buf.is_absolute()
+            || path_buf
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return Err(ClaudeError::message(format!(
+                "invalid MCP config path: {path}"
+            )));
+        }
         let mode = if (1..=0o777).contains(&configuration.mode) {
             u32::try_from(configuration.mode).unwrap_or(0o600)
         } else {
             0o600
         };
         let mut options = OpenOptions::new();
-        options.create(true).truncate(true).write(true).mode(mode);
-        let mut file = options.open(path).await.map_err(|error| {
+        options
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(mode)
+            .custom_flags(libc::O_NOFOLLOW);
+        let mut file = options.open(path_buf).await.map_err(|error| {
             ClaudeError::message(format!("failed to write MCP config to {path}: {error}"))
+        })?;
+        file.set_permissions({
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::Permissions::from_mode(mode)
+        })
+        .await
+        .map_err(|error| {
+            ClaudeError::message(format!(
+                "failed to set permissions on MCP config {path}: {error}"
+            ))
         })?;
         file.write_all(&decoded).await.map_err(|error| {
             ClaudeError::message(format!("failed to write MCP config to {path}: {error}"))
@@ -1095,16 +1120,27 @@ impl ClaudeCodeExecutor {
         Ok(())
     }
 
-    /// 打印 `/tmp/claude-code.log`，保持 标题、分隔线和末尾换行。
+    /// 流式打印 `/tmp/claude-code.log`（拒绝符号链接，最多读取 1 MiB），避免一次性将大日志载入内存。
     async fn print_code_logs(&self) {
-        let data = match tokio::fs::read(CLAUDE_CODE_LOG_PATH).await {
-            Ok(data) => data,
+        const MAX_PRINT_LOG_BYTES: usize = 1024 * 1024;
+        let mut options = OpenOptions::new();
+        options.read(true).custom_flags(libc::O_NOFOLLOW);
+        let mut file = match options.open(CLAUDE_CODE_LOG_PATH).await {
+            Ok(file) => file,
             Err(error) => {
                 tracing::warn!(path = CLAUDE_CODE_LOG_PATH, error = %error, "Failed to read Claude Code logs");
                 return;
             }
         };
-        if data.is_empty() {
+        let mut first_chunk = vec![0_u8; 32 * 1024];
+        let first_read = match file.read(&mut first_chunk).await {
+            Ok(read) => read,
+            Err(error) => {
+                tracing::warn!(path = CLAUDE_CODE_LOG_PATH, error = %error, "Failed to read Claude Code logs");
+                return;
+            }
+        };
+        if first_read == 0 {
             tracing::info!(path = CLAUDE_CODE_LOG_PATH, "Claude Code log file is empty");
             return;
         }
@@ -1115,9 +1151,37 @@ impl ClaudeCodeExecutor {
             .write_all(b"CLAUDE CODE LOGS (/tmp/claude-code.log)\n")
             .await;
         let _ = stdout.write_all(separator.as_bytes()).await;
-        let _ = stdout.write_all(&data).await;
-        if data.last() != Some(&b'\n') {
+        let _ = stdout.write_all(&first_chunk[..first_read]).await;
+        let mut last_byte = first_chunk[..first_read].last().copied();
+        let mut buffer = first_chunk;
+        let mut remaining = MAX_PRINT_LOG_BYTES.saturating_sub(first_read);
+        let mut read_error = false;
+        while remaining > 0 {
+            let chunk_limit = buffer.len().min(remaining);
+            match file.read(&mut buffer[..chunk_limit]).await {
+                Ok(0) => break,
+                Ok(read) => {
+                    last_byte = buffer[..read].last().copied();
+                    let _ = stdout.write_all(&buffer[..read]).await;
+                    remaining -= read;
+                }
+                Err(error) => {
+                    read_error = true;
+                    tracing::warn!(path = CLAUDE_CODE_LOG_PATH, error = %error, "Failed to read Claude Code logs");
+                    break;
+                }
+            }
+        }
+        let truncated = if remaining == 0 && !read_error {
+            matches!(file.read(&mut [0_u8; 1]).await, Ok(n) if n > 0)
+        } else {
+            false
+        };
+        if last_byte != Some(b'\n') {
             let _ = stdout.write_all(b"\n").await;
+        }
+        if truncated {
+            let _ = stdout.write_all(b"[truncated at 1 MiB]\n").await;
         }
         let _ = stdout.write_all(format!("{separator}\n").as_bytes()).await;
     }
@@ -1270,15 +1334,30 @@ async fn close_claude_log(log_file: Arc<Mutex<File>>) {
     }
 }
 
-/// 写 `/tmp/claude-command` 的 shell 可复制形式；失败只记录 warning。
+/// 写 `/tmp/claude-command`（拒绝符号链接，权限收敛为 0600）；失败只记录 warning。
 async fn write_command_file(command: &str, args: &[String]) {
     let path = Path::new("/tmp/claude-command");
     let mut options = OpenOptions::new();
-    options.create(true).truncate(true).write(true).mode(0o644);
+    options
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW);
     let result = match options.open(path).await {
         Ok(mut file) => {
-            file.write_all(shell_command(command, args).as_bytes())
+            if let Err(error) = file
+                .set_permissions({
+                    use std::os::unix::fs::PermissionsExt as _;
+                    std::fs::Permissions::from_mode(0o600)
+                })
                 .await
+            {
+                Err(error)
+            } else {
+                file.write_all(shell_command(command, args).as_bytes())
+                    .await
+            }
         }
         Err(error) => Err(error),
     };

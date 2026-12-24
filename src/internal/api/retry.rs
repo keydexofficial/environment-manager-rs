@@ -55,13 +55,26 @@ fn calculate_backoff(attempt: usize, config: &RetryConfig) -> Duration {
         return config.initial_backoff;
     }
 
-    let factor = config.backoff_factor.powi(attempt.saturating_sub(1) as i32);
-    let base = config
-        .initial_backoff
-        .mul_f64(factor)
-        .min(config.max_backoff);
+    let factor = if config.backoff_factor.is_finite() && config.backoff_factor >= 0.0 {
+        let exponent = i32::try_from(attempt.saturating_sub(1)).unwrap_or(i32::MAX);
+        config.backoff_factor.powi(exponent)
+    } else {
+        1.0
+    };
+    let base = if !factor.is_finite() || factor.is_nan() {
+        config.max_backoff
+    } else {
+        let seconds = config.initial_backoff.as_secs_f64() * factor;
+        if !seconds.is_finite() || seconds >= config.max_backoff.as_secs_f64() {
+            config.max_backoff
+        } else {
+            Duration::from_secs_f64(seconds.max(0.0))
+        }
+    };
     let jitter = rand::rng().random_range(0.0..0.3);
-    base + base.mul_f64(jitter)
+    base.saturating_add(Duration::from_secs_f64(
+        (base.as_secs_f64() * jitter).max(0.0),
+    ))
 }
 
 impl HttpClient {

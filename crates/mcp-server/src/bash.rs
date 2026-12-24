@@ -238,7 +238,7 @@ pub async fn run(
     if cancellation.is_cancelled() {
         return not_started("not started: context canceled");
     }
-    if let Err(e) = util::create_dir_all(util::OUTPUT_DIR).await {
+    if let Err(e) = util::ensure_output_dir().await {
         return not_started(format!(
             "failed to create output dir: {}",
             util::io_error("mkdir", Path::new(util::OUTPUT_DIR), &e)
@@ -372,6 +372,7 @@ pub async fn run(
     let pid = child.id().unwrap();
     struct ProcessGroupGuard(Option<u32>);
     impl Drop for ProcessGroupGuard {
+        /// 在未来被提前丢弃或中止时强制清理子进程组，防止进程泄漏。
         fn drop(&mut self) {
             if let Some(pid) = self.0.take() {
                 signal_group(pid, Signal::SIGKILL);

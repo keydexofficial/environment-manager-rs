@@ -13,7 +13,10 @@ use sha1::{Digest as _, Sha1};
 use tokio_util::sync::CancellationToken;
 use walkdir::WalkDir;
 
-use crate::internal::{tunnel::actions::ActionError, util::format_duration};
+use crate::internal::{
+    tunnel::actions::ActionError,
+    util::{escape_path_segment, format_duration},
+};
 
 use super::types::{Deployment, FileEntry, VercelClient, VercelErrorResponse};
 
@@ -187,7 +190,11 @@ impl VercelClient {
                 return Err("deployment wait cancelled".into());
             }
 
-            let mut url = format!("{}/v13/deployments/{deployment_id}", self.base_url);
+            let mut url = format!(
+                "{}/v13/deployments/{}",
+                self.base_url,
+                escape_path_segment(deployment_id)
+            );
             append_team_id(&mut url, &self.team_id);
             let request = self
                 .http_client
@@ -397,6 +404,7 @@ async fn wait_for_deployment_poll(cancellation: &CancellationToken) -> Result<()
     }
 }
 
+/// 拒绝符号链接并按上限读取普通文件内容。
 fn read_file_limited(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
     use std::os::unix::fs::OpenOptionsExt as _;
@@ -416,11 +424,11 @@ fn read_file_limited(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
     Ok(data)
 }
 
-/// 在 URL 后按 字符串拼接方式附加 team ID，不额外 percent-encode。
+/// 在 URL 后附加经 percent-encode 的 `teamId` 查询参数。
 fn append_team_id(url: &mut String, team_id: &str) {
     if !team_id.is_empty() {
         url.push_str("?teamId=");
-        url.push_str(team_id);
+        url.push_str(&url::form_urlencoded::byte_serialize(team_id.as_bytes()).collect::<String>());
     }
 }
 

@@ -266,6 +266,7 @@ async fn download_ca_bundle(base_url: &Url, system_ca: &Path, output: &Path) -> 
 
 const MAX_CA_BUNDLE_BYTES: usize = 4 * 1024 * 1024;
 
+/// 在保留 `base_url` 路径前缀的前提下拼接子路径。
 fn join_base_path(base_url: &Url, path: &str) -> Result<Url> {
     let base = base_url.as_str().trim_end_matches('/');
     let suffix = path.trim_start_matches('/');
@@ -497,10 +498,13 @@ async fn relay_tcp_to_websocket(
                 send_chunked(&mut websocket_writer, &tcp_buffer[..read]).await?;
             }
             _ = keepalive.tick() => {
-                websocket_writer
-                    .send(Message::Binary(encode_chunk(&[])?.into()))
-                    .await
-                    .context("failed to send upstream proxy keepalive")?;
+                tokio::time::timeout(
+                    WS_SEND_TIMEOUT,
+                    websocket_writer.send(Message::Binary(encode_chunk(&[])?.into())),
+                )
+                .await
+                .context("upstream proxy keepalive timed out")?
+                .context("failed to send upstream proxy keepalive")?;
             }
         }
     }
@@ -632,13 +636,18 @@ fn parse_connect_request(buffer: &[u8]) -> ConnectParse {
     })
 }
 
-/// 将任意字节按协议上限切片后写入 WebSocket。
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// 将任意字节按协议上限切片后写入 WebSocket，单帧发送设超时防止对端阻塞。
 async fn send_chunked(writer: &mut LocalWebSocketSink, data: &[u8]) -> Result<()> {
     for chunk in data.chunks(MAX_CHUNK_BYTES) {
-        writer
-            .send(Message::Binary(encode_chunk(chunk)?.into()))
-            .await
-            .context("failed to write upstream proxy WebSocket")?;
+        tokio::time::timeout(
+            WS_SEND_TIMEOUT,
+            writer.send(Message::Binary(encode_chunk(chunk)?.into())),
+        )
+        .await
+        .context("upstream proxy WebSocket send timed out")?
+        .context("failed to write upstream proxy WebSocket")?;
     }
     Ok(())
 }

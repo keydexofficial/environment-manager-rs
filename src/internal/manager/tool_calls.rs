@@ -1,5 +1,6 @@
 //! Brain 模式沙箱工具调用的领取、执行、本地 ledger 与上报。
 use crate::internal::mcp::servers::runtime_tools::{Registry, ToolResult};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Utc};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -11,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 pub(super) const DRAIN_GRACE: Duration = Duration::from_secs(10);
 pub(super) const ABORT_BUDGET: Duration = Duration::from_secs(5);
 const CLAIM_BLOCK_MS: u64 = 25_000;
+const STARTED_MARKER_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const SHUTDOWN_NOTE: &str =
     "Sandbox manager shut down before the command finished; the output above may be partial.";
 
@@ -28,11 +30,56 @@ struct Call {
 struct Claims {
     calls: Vec<Call>,
 }
+/// 序列化结果字节为 base64，同时兼容反序列化旧版 JSON 整数数组。
+mod completion_body_serde {
+    use super::*;
+    use serde::{Deserializer, Serializer, de};
+
+    /// 以 base64 字符串写入结果字节，避免 JSON 整数数组膨胀约 4 倍。
+    pub(super) fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    /// 读取 base64 字符串或旧版 JSON 整数数组。
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<u8>, D::Error> {
+        /// 兼容字符串和整数数组两种编码的 visitor。
+        struct BodyVisitor;
+
+        impl<'de> de::Visitor<'de> for BodyVisitor {
+            type Value = Vec<u8>;
+
+            /// 描述合法编码格式。
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a base64 string or byte array")
+            }
+
+            /// 解码 base64 字符串。
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                STANDARD.decode(value).map_err(de::Error::custom)
+            }
+
+            /// 解码旧版 JSON 整数数组。
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut bytes = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(byte) = seq.next_element::<u8>()? {
+                    bytes.push(byte);
+                }
+                Ok(bytes)
+            }
+        }
+
+        deserializer.deserialize_any(BodyVisitor)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Completion {
     status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
+    #[serde(with = "completion_body_serde")]
     body: Vec<u8>,
 }
 impl Completion {
@@ -207,7 +254,16 @@ impl Runner {
                 continue;
             };
             if name.ends_with(".tmp") {
-                tokio::fs::remove_file(entry.path()).await?;
+                let _ = tokio::fs::remove_file(entry.path()).await;
+                continue;
+            }
+            if name.ends_with(".started") {
+                if let Ok(metadata) = entry.metadata().await
+                    && let Ok(modified) = metadata.modified()
+                    && modified.elapsed().is_ok_and(|age| age > STARTED_MARKER_TTL)
+                {
+                    let _ = tokio::fs::remove_file(entry.path()).await;
+                }
                 continue;
             }
             let Some((call_uuid, attempt)) = name
@@ -231,10 +287,24 @@ impl Runner {
         Ok(calls)
     }
 
-    /// 读取 ledger 中保存的结果并补报，服务端确认后删除结果文件。
+    /// 读取 ledger 中保存的结果并补报，损坏文件移至 `.corrupt` 隔离；服务端确认后删除结果文件。
     async fn replay(&self, call: Call, halt: &CancellationToken) -> std::io::Result<()> {
-        let bytes = tokio::fs::read(self.ledger(&call, "result")).await?;
-        let completion: Completion = serde_json::from_slice(&bytes)?;
+        let result_path = self.ledger(&call, "result");
+        let bytes = tokio::fs::read(&result_path).await?;
+        let completion: Completion = match serde_json::from_slice(&bytes) {
+            Ok(completion) => completion,
+            Err(error) => {
+                let quarantine = self.ledger(&call, "result.corrupt");
+                tracing::warn!(
+                    call_uuid = %call.call_uuid,
+                    attempt = call.attempt,
+                    error = %error,
+                    "quarantining corrupt tool call result file"
+                );
+                let _ = tokio::fs::rename(&result_path, &quarantine).await;
+                return Ok(());
+            }
+        };
         if self.report(&call, completion, halt).await? {
             self.forget(&call).await?;
         }
@@ -310,19 +380,35 @@ impl Runner {
             return Ok(());
         }
         use tokio::io::AsyncWriteExt;
-        let mut file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(marker)
-            .await?;
-        file.write_all(format!("{}", call.attempt).as_bytes())
-            .await?;
-        file.sync_all().await?;
-        tokio::fs::File::open(&self.directory)
-            .await?
-            .sync_all()
-            .await?;
+        let marker_tmp = self
+            .directory
+            .join(format!("{}-{}.started.tmp", call.call_uuid, call.attempt));
+        let write_marker = async {
+            let mut file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&marker_tmp)
+                .await?;
+            file.write_all(format!("{}", call.attempt).as_bytes())
+                .await?;
+            file.sync_all().await?;
+            // 使用 hard_link 原子提交：与 rename 不同，目标已存在时返回 AlreadyExists 而非静默覆盖。
+            tokio::fs::hard_link(&marker_tmp, &marker).await?;
+            let _ = tokio::fs::remove_file(&marker_tmp).await;
+            tokio::fs::File::open(&self.directory)
+                .await?
+                .sync_all()
+                .await
+        }
+        .await;
+        if let Err(error) = write_marker {
+            let _ = tokio::fs::remove_file(&marker_tmp).await;
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                return Ok(());
+            }
+            return Err(error);
+        }
         let cancellation = signals.abort.child_token();
         let execution = tool.handle(cancellation.clone(), call.input.clone());
         tokio::pin!(execution);
@@ -414,13 +500,20 @@ impl Runner {
         let bytes = serde_json::to_vec(&completion)?;
         let path = self.ledger(call, "result");
         let temporary = self.ledger(call, "tmp");
-        tokio::fs::write(&temporary, bytes).await?;
-        tokio::fs::File::open(&temporary).await?.sync_all().await?;
-        tokio::fs::rename(temporary, path).await?;
-        tokio::fs::File::open(&self.directory)
-            .await?
-            .sync_all()
-            .await?;
+        let persisted = async {
+            tokio::fs::write(&temporary, bytes).await?;
+            tokio::fs::File::open(&temporary).await?.sync_all().await?;
+            tokio::fs::rename(&temporary, &path).await?;
+            tokio::fs::File::open(&self.directory)
+                .await?
+                .sync_all()
+                .await
+        }
+        .await;
+        if let Err(error) = persisted {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(error);
+        }
         if self.report(call, completion, halt).await? {
             self.forget(call).await?;
         }
