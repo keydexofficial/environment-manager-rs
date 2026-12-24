@@ -97,17 +97,21 @@ impl Runner {
             draining: draining.clone(),
             ..Signals::default()
         };
+        let mut pending_replays = std::collections::VecDeque::from(self.saved_results().await?);
         let mut executions = tokio::task::JoinSet::new();
-        for call in self.saved_results().await? {
-            let runner = self.clone();
-            let signals = signals.clone();
-            executions.spawn(async move { runner.replay(call, &signals.halt).await });
-        }
         loop {
             while let Some(result) = executions.try_join_next() {
                 Self::execution_finished(result);
             }
-            if executions.len() == 4 {
+            while executions.len() < 4 {
+                let Some(call) = pending_replays.pop_front() else {
+                    break;
+                };
+                let runner = self.clone();
+                let signals = signals.clone();
+                executions.spawn(async move { runner.replay(call, &signals.halt).await });
+            }
+            if executions.len() >= 4 {
                 tokio::select! {
                     () = draining.cancelled() => break,
                     Some(result) = executions.join_next() => Self::execution_finished(result),
@@ -337,10 +341,18 @@ impl Runner {
                 result = &mut execution => break result.unwrap_or_else(|error|tool.error_result(error)),
                 () = signals.abort.cancelled(), if interruption.is_none() => { interruption = Some("executor_shutdown"); cancellation.cancel(); }
                 () = &mut deadline, if interruption.is_none() => { interruption = Some("deadline"); cancellation.cancel(); }
-                () = &mut heartbeat, if !heartbeat_done => {
+                hb_state = &mut heartbeat, if !heartbeat_done => {
                     heartbeat_done = true;
                     if cancellation.is_cancelled() && interruption.is_none() {
-                        interruption = Some("stop_requested");
+                        interruption = match hb_state.as_deref() {
+                            Some("expired") => Some("deadline"),
+                            Some("lost" | "cancelled") => None,
+                            _ => Some("stop_requested"),
+                        };
+                        if matches!(hb_state.as_deref(), Some("lost" | "cancelled")) {
+                            let _ = execution.as_mut().await;
+                            return Ok(());
+                        }
                     }
                 }
             }
@@ -356,17 +368,17 @@ impl Runner {
             .await
     }
     /// 周期性续约执行租约，服务端要求停止或调用已结束时取消本次执行。
-    async fn heartbeat(&self, call: &Call, cancellation: &CancellationToken) {
+    async fn heartbeat(&self, call: &Call, cancellation: &CancellationToken) -> Option<String> {
         let mut interval = tokio::time::interval(Duration::from_secs(10));
         loop {
-            tokio::select! {()=cancellation.cancelled()=>return,_=interval.tick()=>{}}
-            let state = tokio::select! {()=cancellation.cancelled()=>return,state=self.event(call,"heartbeat")=>state};
+            tokio::select! {()=cancellation.cancelled()=>return None,_=interval.tick()=>{}}
+            let state = tokio::select! {()=cancellation.cancelled()=>return None,state=self.event(call,"heartbeat")=>state};
             if let Ok(state) = state
                 && ["cancel_requested", "lost", "cancelled", "expired"]
                     .contains(&state.state.as_str())
             {
                 cancellation.cancel();
-                return;
+                return Some(state.state);
             }
         }
     }
@@ -446,7 +458,7 @@ impl Runner {
                 tokio::select! {
                     ()=halt.cancelled()=>return Ok(false),
                     response=&mut request=>break response,
-                    ()=&mut heartbeat,if !heartbeat_done=>{heartbeat_done=true;}
+                    _=&mut heartbeat,if !heartbeat_done=>{heartbeat_done=true;}
                 }
             };
             if let Ok(response) = response
@@ -454,10 +466,10 @@ impl Runner {
                     || [
                         StatusCode::BAD_REQUEST,
                         StatusCode::PAYLOAD_TOO_LARGE,
-                        StatusCode::UNAUTHORIZED,
                         StatusCode::FORBIDDEN,
                         StatusCode::NOT_FOUND,
                         StatusCode::CONFLICT,
+                        StatusCode::GONE,
                     ]
                     .contains(&response.status()))
             {
@@ -466,7 +478,7 @@ impl Runner {
             tokio::select! {
                 ()=halt.cancelled()=>return Ok(false),
                 ()=tokio::time::sleep(delay)=>{},
-                ()=&mut heartbeat,if !heartbeat_done=>{heartbeat_done=true;}
+                _=&mut heartbeat,if !heartbeat_done=>{heartbeat_done=true;}
             }
             delay = (delay * 2).min(Duration::from_secs(30));
         }

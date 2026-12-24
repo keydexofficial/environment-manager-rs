@@ -214,6 +214,7 @@ impl LeaseManager {
                     // heartbeat loop；该 loop 退出时会通知正在等待的 stop 调用。
                     self.spawn_background_tasks();
                 } else {
+                    self.inner.heartbeat_loop_exited.cancel();
                     return Err(LeaseManagerError::StoppedWhileStarting);
                 }
             } else {

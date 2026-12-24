@@ -165,8 +165,7 @@ impl AgentProxy {
             .ok_or_else(|| anyhow!("API base URL has no host"))?;
         download_ca_bundle(&base_url, &paths.system_ca, &paths.ca_bundle).await?;
 
-        let mut websocket_url = base_url
-            .join(WEBSOCKET_PATH)
+        let mut websocket_url = join_base_path(&base_url, WEBSOCKET_PATH)
             .context("failed to build upstream proxy WebSocket URL")?;
         let websocket_scheme = match websocket_url.scheme() {
             "http" => "ws",
@@ -265,6 +264,14 @@ async fn download_ca_bundle(base_url: &Url, system_ca: &Path, output: &Path) -> 
     download_ca_bundle_with_timeout(base_url, system_ca, output, CA_DOWNLOAD_TIMEOUT).await
 }
 
+const MAX_CA_BUNDLE_BYTES: usize = 4 * 1024 * 1024;
+
+fn join_base_path(base_url: &Url, path: &str) -> Result<Url> {
+    let base = base_url.as_str().trim_end_matches('/');
+    let suffix = path.trim_start_matches('/');
+    Ok(Url::parse(&format!("{base}/{suffix}"))?)
+}
+
 /// 使用显式超时下载并合并 CA，供生产固定上限与故障测试共用。
 async fn download_ca_bundle_with_timeout(
     base_url: &Url,
@@ -272,16 +279,22 @@ async fn download_ca_bundle_with_timeout(
     output: &Path,
     timeout: Duration,
 ) -> Result<()> {
-    let endpoint = base_url.join(CA_CERT_PATH)?;
-    let ccr_ca = reqwest::Client::builder()
+    let endpoint = join_base_path(base_url, CA_CERT_PATH)?;
+    let mut response = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
         .build()?
         .get(endpoint)
         .send()
         .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
+        .error_for_status()?;
+    let mut ccr_ca = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if ccr_ca.len().saturating_add(chunk.len()) > MAX_CA_BUNDLE_BYTES {
+            bail!("upstream proxy CA certificate exceeds maximum size");
+        }
+        ccr_ca.extend_from_slice(&chunk);
+    }
     if ccr_ca.iter().all(u8::is_ascii_whitespace) {
         bail!("upstream proxy CA certificate is empty");
     }

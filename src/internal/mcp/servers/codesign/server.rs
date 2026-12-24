@@ -9,7 +9,7 @@ use std::{
     io::Write as _,
     os::unix::fs::OpenOptionsExt as _,
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::Arc,
 };
 
 use async_trait::async_trait;
@@ -28,7 +28,6 @@ use crate::internal::{
 use super::{CodeSignMCPServer, SourceInfo, read_file_content};
 
 const CONFIG_PATH: &str = "/tmp/codesign-mcp-config.json";
-static ENVIRONMENT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 impl CodeSignMCPServer {
     /// 创建 code-sign 唯一的 `sign_file` 工具。
@@ -227,18 +226,6 @@ impl CodeSignMCPServer {
             self.base_server.start(tools).await.map_err(|error| {
                 McpError::message(format!("failed to start base server: {error}"))
             })?;
-
-        // Rust 2024 将进程环境修改标为 unsafe；全模块锁保证本模块不会并发修改，应用
-        // 启动流程也在 worker/子进程启动前完成 MCP 配置。
-        let _guard = ENVIRONMENT_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // SAFETY: 调用发生在 MCP 启动配置阶段，并由进程级锁串行化；值均为 owned UTF-8。
-        unsafe {
-            std::env::set_var("CODESIGN_MCP_PORT", config.port.to_string());
-            std::env::set_var("CODESIGN_MCP_TOKEN", &config.bearer_token);
-        }
 
         if let Ok(data) = serde_json::to_vec(&json!({
             "port": config.port,

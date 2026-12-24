@@ -245,13 +245,22 @@ where
 
 /// 等待管道读取任务，并在尚无主错误时记录读取错误。
 async fn join_pipe(
-    task: Option<JoinHandle<io::Result<Vec<u8>>>>,
+    mut task: Option<JoinHandle<io::Result<Vec<u8>>>>,
     primary: &mut Option<CommandFailureKind>,
 ) -> Vec<u8> {
-    let Some(task) = task else {
+    let Some(mut handle) = task.take() else {
         return Vec::new();
     };
-    match task.await {
+    let waited = tokio::time::timeout(Duration::from_secs(2), &mut handle).await;
+    let outcome = match waited {
+        Ok(result) => result,
+        Err(_) => {
+            handle.abort();
+            let _ = handle.await;
+            return Vec::new();
+        }
+    };
+    match outcome {
         Ok(Ok(output)) => output,
         Ok(Err(error)) => {
             if primary.is_none() {

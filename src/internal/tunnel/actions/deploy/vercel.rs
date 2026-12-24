@@ -258,7 +258,25 @@ pub fn collect_files(directory: impl AsRef<Path>) -> Result<CollectedFiles, Acti
         }
 
         let path = entry.path();
-        let data = std::fs::read(path).map_err(|error| {
+        let metadata = std::fs::symlink_metadata(path).map_err(|error| {
+            format!(
+                "collect files from {}: stat {}: {error}",
+                directory.display(),
+                path.display()
+            )
+        })?;
+        if !metadata.file_type().is_file() {
+            continue;
+        }
+        let remaining = MAX_DEPLOYMENT_BYTES.saturating_sub(total_bytes);
+        if metadata.len() > remaining as u64 {
+            return Err(format!(
+                "collect files from {}: deployment exceeds max size",
+                directory.display()
+            )
+            .into());
+        }
+        let data = read_file_limited(path, remaining).map_err(|error| {
             format!(
                 "collect files from {}: read file {}: {error}",
                 directory.display(),
@@ -377,6 +395,25 @@ async fn wait_for_deployment_poll(cancellation: &CancellationToken) -> Result<()
             Err("deployment poll cancelled".into())
         }
     }
+}
+
+fn read_file_limited(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut data = Vec::new();
+    let max_read = (limit as u64).saturating_add(1);
+    file.take(max_read).read_to_end(&mut data)?;
+    Ok(data)
 }
 
 /// 在 URL 后按 字符串拼接方式附加 team ID，不额外 percent-encode。

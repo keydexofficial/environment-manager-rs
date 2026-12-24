@@ -215,13 +215,14 @@ impl Handler {
                     GitProxyError::message(format!("failed to send request to upstream: {error}"))
                 })?;
         let status = upstream_response.status();
-        let response_headers = upstream_response.headers().clone();
+        let mut response_headers = upstream_response.headers().clone();
+        strip_hop_by_hop_headers(&mut response_headers);
         tracing::info!("repo" = ?(repo_key.clone()), "status" = ?(i64::from(status.as_u16())), "{}", "Received response from upstream");
 
         let response_body = if status >= StatusCode::BAD_REQUEST {
-            let bytes = upstream_response.bytes().await.map_err(|error| {
-                GitProxyError::message(format!("failed to read upstream error response: {error}"))
-            })?;
+            response_headers.remove(reqwest::header::CONTENT_LENGTH);
+            response_headers.remove(reqwest::header::CONTENT_ENCODING);
+            let bytes = read_limited_error_body(upstream_response, MAX_ERROR_BODY_BYTES).await?;
             Body::from(sanitize_string(&String::from_utf8_lossy(&bytes)))
         } else {
             Body::from_stream(upstream_response.bytes_stream())
@@ -239,15 +240,66 @@ impl Handler {
 /// Reqwest 的 `Policy::none` 会把原始 3xx 状态、header 与 body 返回给 Git 客户端，
 /// 并确保 Basic token 不会被
 /// 重放到 Location 指向的其他 host。TLS 使用 Cargo 已启用的 rustls 栈。
+const MAX_ERROR_BODY_BYTES: usize = 1024 * 1024;
+
+fn strip_hop_by_hop_headers(headers: &mut HeaderMap) {
+    let extra: Vec<reqwest::header::HeaderName> = headers
+        .get_all(reqwest::header::CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(|name| reqwest::header::HeaderName::from_bytes(name.trim().as_bytes()).ok())
+        .collect();
+    for name in extra {
+        headers.remove(name);
+    }
+    for name in [
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ] {
+        headers.remove(name);
+    }
+}
+
+async fn read_limited_error_body(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> GitProxyResult<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        GitProxyError::message(format!("failed to read upstream error response: {error}"))
+    })? {
+        let remaining = limit.saturating_sub(body.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        body.extend_from_slice(&chunk[..take]);
+        if chunk.len() >= remaining {
+            break;
+        }
+    }
+    Ok(body)
+}
+
 pub(super) fn new_http_client() -> GitProxyResult<reqwest::Client> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(std::time::Duration::from_secs(120))
         .build()
         .map_err(|error| GitProxyError::message(format!("failed to create HTTP client: {error}")))
 }
 
-/// 删除客户端不能控制的三个请求头，并保留其余 header 的全部多值。
+/// 删除客户端不能控制的请求头和逐跳头，并保留其余 header 的全部多值。
 fn filtered_request_headers(mut headers: HeaderMap) -> HeaderMap {
+    strip_hop_by_hop_headers(&mut headers);
     headers.remove(AUTHORIZATION);
     headers.remove(HOST);
     headers.remove(X_TOKEN_BACKEND);

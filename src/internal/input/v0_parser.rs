@@ -128,7 +128,7 @@ impl V0Parser {
         if let Some(config_file) = &startup_context.mcp_config_file
             && let Ok(content) = STANDARD.decode(&config_file.content)
         {
-            tracing::debug!("path" = ?(&config_file.path), "content" = ?(String::from_utf8_lossy(&content)), "{}", "Pre-computed MCP config file");
+            tracing::debug!("path" = ?(&config_file.path), "content_len" = content.len(), "{}", "Pre-computed MCP config file");
         }
     }
 

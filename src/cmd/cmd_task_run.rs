@@ -1164,12 +1164,12 @@ fn log_task_run_shutdown_signal(signal: &'static str) {
 async fn wait_for_task_run_manager_shutdown(
     manager_future: &mut Pin<Box<dyn Future<Output = Result<(), ManagerError>> + Send + '_>>,
 ) -> Result<(), ManagerError> {
-    match tokio::time::timeout(Duration::from_secs(10), manager_future).await {
+    match tokio::time::timeout(Duration::from_secs(25), manager_future).await {
         Ok(result) => result,
         Err(_) => {
-            tracing::error!("{}", "Manager shutdown timed out after 10 seconds");
+            tracing::error!("{}", "Manager shutdown timed out after 25 seconds");
             Err(ManagerError::message(
-                "manager shutdown timed out after 10 seconds",
+                "manager shutdown timed out after 25 seconds",
             ))
         }
     }

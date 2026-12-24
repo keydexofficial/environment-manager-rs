@@ -188,7 +188,7 @@ impl GitHandler<'_> {
             .as_ref()
             .is_some_and(|url| !url.is_empty())
         {
-            tracing::info!("repo_url" = ?(&git_url), "repo" = ?(&git_source.git_info.repo), "{}", "Using custom git URL");
+            tracing::info!("repo_url" = ?(self.sanitize_url(&git_url)), "repo" = ?(&git_source.git_info.repo), "{}", "Using custom git URL");
         }
         let repo_path = git_source.get_directory(&self.base_dir);
         let new_repository = prepare_repository_directory(&repo_path, process_mode)?;
@@ -470,7 +470,7 @@ impl GitHandler<'_> {
         let base_delay_seconds = 2 + unix_nanos_mod(3);
         let mut last_error = None;
 
-        tracing::info!("repo_url" = ?(git_url), "max_attempts" = ?(MAX_ATTEMPTS), "{}", "Validating repository access via git proxy");
+        tracing::info!("repo_url" = ?(self.sanitize_url(git_url)), "max_attempts" = ?(MAX_ATTEMPTS), "{}", "Validating repository access via git proxy");
 
         for attempt in 0..MAX_ATTEMPTS {
             if attempt > 0 {
@@ -509,23 +509,23 @@ impl GitHandler<'_> {
             {
                 Ok(()) => {
                     if attempt > 0 {
-                        tracing::info!("attempt" = ?(attempt + 1), "repo_url" = ?(git_url), "{}", "Git proxy validation succeeded after retry");
+                        tracing::info!("attempt" = ?(attempt + 1), "repo_url" = ?(self.sanitize_url(git_url)), "{}", "Git proxy validation succeeded after retry");
                     } else {
-                        tracing::info!("repo_url" = ?(git_url), "{}", "Git proxy validation succeeded");
+                        tracing::info!("repo_url" = ?(self.sanitize_url(git_url)), "{}", "Git proxy validation succeeded");
                     }
                     return Ok(());
                 }
                 Err(error) => {
                     last_error = Some(error.to_string());
                     if attempt < MAX_ATTEMPTS - 1 {
-                        tracing::warn!("attempt" = ?(attempt + 1), "max_attempts" = ?(MAX_ATTEMPTS), "repo_url" = ?(git_url), "error" = ?(error.to_string()), "{}", "Git proxy validation failed, will retry");
+                        tracing::warn!("attempt" = ?(attempt + 1), "max_attempts" = ?(MAX_ATTEMPTS), "repo_url" = ?(self.sanitize_url(git_url)), "error" = ?(error.to_string()), "{}", "Git proxy validation failed, will retry");
                     }
                 }
             }
         }
 
         let last_error = last_error.unwrap_or_default();
-        tracing::error!("max_attempts" = ?(MAX_ATTEMPTS), "repo_url" = ?(git_url), "error" = ?(&last_error), "{}", "Git proxy validation failed after all retries");
+        tracing::error!("max_attempts" = ?(MAX_ATTEMPTS), "repo_url" = ?(self.sanitize_url(git_url)), "error" = ?(&last_error), "{}", "Git proxy validation failed after all retries");
         Err(SourcesError::message(format!(
             "git proxy validation failed after {MAX_ATTEMPTS} attempts: {}",
             last_error
@@ -620,7 +620,7 @@ impl GitHandler<'_> {
         new_repository: bool,
     ) -> SourcesResult<()> {
         let using_authenticated_url = git_url != authenticated_url;
-        tracing::info!("repo_path" = ?(repo_path.to_string_lossy()), "repo_url" = ?(git_url), "repo_name" = ?(repo_name), "authenticated" = ?(using_authenticated_url), "{}", "Cloning repository");
+        tracing::info!("repo_path" = ?(repo_path.to_string_lossy()), "repo_url" = ?(self.sanitize_url(git_url)), "repo_name" = ?(repo_name), "authenticated" = ?(using_authenticated_url), "{}", "Cloning repository");
         let result = self
             .clone_repository_inner(
                 cancellation,
@@ -886,9 +886,9 @@ impl GitHandler<'_> {
                 if new_repository { "1" } else { "50" }.to_owned(),
             ];
             if new_repository {
-                fetch_args.extend(["--no-tags".to_owned(), "--".to_owned()]);
+                fetch_args.push("--no-tags".to_owned());
             }
-            fetch_args.extend(["origin".to_owned(), ref_name.to_owned()]);
+            fetch_args.extend(["--".to_owned(), "origin".to_owned(), ref_name.to_owned()]);
             if let Err(error) = self
                 .run_git_fetch_with_retry(
                     cancellation,
@@ -1208,11 +1208,15 @@ impl GitHandler<'_> {
         branch: &str,
     ) -> bool {
         tracing::debug!("branch" = ?(branch), "{}", "Checking if branch exists on remote");
+        if branch.starts_with('-') || authenticated_url.starts_with('-') {
+            return false;
+        }
         let args = vec![
             "-c".to_owned(),
             GIT_HTTP_PROXY_AUTH_CONFIG.to_owned(),
             "ls-remote".to_owned(),
             "--heads".to_owned(),
+            "--".to_owned(),
             authenticated_url.to_owned(),
             branch.to_owned(),
         ];
@@ -1299,7 +1303,12 @@ impl GitHandler<'_> {
         }
 
         let ref_spec = format!("{target_branch}:{target_branch}");
-        let fetch_args = vec!["fetch".to_owned(), "origin".to_owned(), ref_spec];
+        let fetch_args = vec![
+            "fetch".to_owned(),
+            "--".to_owned(),
+            "origin".to_owned(),
+            ref_spec,
+        ];
         let result = match self
             .run_git_command(
                 cancellation,
@@ -1535,12 +1544,16 @@ impl GitHandler<'_> {
             return Ok(());
         }
 
-        tracing::info!("repo" = ?(&git_source.git_info.repo), "custom_url" = ?(custom_url), "{}", "Updating to custom git URL");
+        tracing::info!("repo" = ?(&git_source.git_info.repo), "custom_url" = ?(self.sanitize_url(&custom_url)), "{}", "Updating to custom git URL");
 
+        if custom_url.starts_with('-') {
+            return Err(SourcesError::message("invalid git remote URL"));
+        }
         let args = vec![
             "remote".to_owned(),
             "set-url".to_owned(),
             "origin".to_owned(),
+            "--".to_owned(),
             custom_url.clone(),
         ];
         let outcome = run_external_command(

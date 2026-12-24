@@ -431,7 +431,7 @@ impl ClaudeCodeExecutor {
             }
             let flag = format!("--{key}");
             args.extend([flag.clone(), value.clone()]);
-            tracing::info!(flag = %flag, value = %value, "Added gateway arg to command");
+            tracing::info!(flag = %flag, value_len = value.len(), "Added gateway arg to command");
         }
 
         if let Some(local_prompt) = self
@@ -1353,6 +1353,10 @@ where
     R: AsyncRead + Unpin,
 {
     let mut captured = Vec::new();
+    let max_capture = match destination {
+        StreamDestination::Stdout => 0,
+        StreamDestination::Stderr => 100 * 1024,
+    };
     let mut buffer = vec![0_u8; STREAM_BUFFER_SIZE];
     loop {
         let read = reader.read(&mut buffer).await?;
@@ -1360,7 +1364,21 @@ where
             return Ok(captured);
         }
         let bytes = &buffer[..read];
-        captured.extend_from_slice(bytes);
+        if max_capture > 0 {
+            if bytes.len() >= max_capture {
+                captured.clear();
+                captured.extend_from_slice(&bytes[bytes.len() - max_capture..]);
+            } else {
+                let overflow = captured
+                    .len()
+                    .saturating_add(bytes.len())
+                    .saturating_sub(max_capture);
+                if overflow > 0 {
+                    captured.drain(..overflow);
+                }
+                captured.extend_from_slice(bytes);
+            }
+        }
         log_file.lock().await.write_all(bytes).await?;
         if verbose {
             match destination {
@@ -1378,10 +1396,17 @@ where
 ///
 /// 当前 Tokio join/I/O 文案都是 UTF-8，但统一使用字节类型可避免它与 spawn 的
 /// 非 UTF-8 路径错误在 `ExecutionRun` 汇合时被迫提前转换。
-async fn join_stream(task: JoinHandle<io::Result<Vec<u8>>>) -> Result<Vec<u8>, Vec<u8>> {
-    task.await
-        .map_err(|error| error.to_string().into_bytes())?
-        .map_err(|error| error.to_string().into_bytes())
+async fn join_stream(mut task: JoinHandle<io::Result<Vec<u8>>>) -> Result<Vec<u8>, Vec<u8>> {
+    match tokio::time::timeout(Duration::from_secs(2), &mut task).await {
+        Ok(joined) => joined
+            .map_err(|error| error.to_string().into_bytes())?
+            .map_err(|error| error.to_string().into_bytes()),
+        Err(_) => {
+            task.abort();
+            let _ = task.await;
+            Ok(Vec::new())
+        }
+    }
 }
 
 /// 写入执行完成事件。

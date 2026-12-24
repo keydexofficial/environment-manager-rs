@@ -370,6 +370,15 @@ pub async fn run(
         }
     };
     let pid = child.id().unwrap();
+    struct ProcessGroupGuard(Option<u32>);
+    impl Drop for ProcessGroupGuard {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0.take() {
+                signal_group(pid, Signal::SIGKILL);
+            }
+        }
+    }
+    let mut pg_guard = ProcessGroupGuard(Some(pid));
     let combined = Arc::new(Mutex::new(out));
     let mut captures = JoinSet::new();
     captures.spawn(output::capture(
@@ -453,6 +462,7 @@ pub async fn run(
         },
         _ = tokio::time::sleep(Duration::from_secs(timeout)) => {
             if on_timeout == "background" {
+                pg_guard.0 = None;
                 crate::logging::info("bash: command continues in background", &[("pid", &pid.to_string()), ("output_file", &output.to_string_lossy()), ("waited_seconds", &timeout.to_string())]);
                 let preview = tail(&output, 2000).await.map(|(text, _)| if text.is_empty() { "(no output yet)".into() } else { text }).unwrap_or_else(|e| format!("(output not readable: {e})"));
                 let mut execution = ExecutionResult {
@@ -490,6 +500,7 @@ pub async fn run(
             Err(_) => finished.await,
         });
     }
+    pg_guard.0 = None;
     let (code, status, signal, duration_ms, wait_error) = result.unwrap().unwrap_or_else(|error| {
         (
             -1,

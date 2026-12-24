@@ -113,8 +113,19 @@ pub fn create_tarball(
             continue;
         }
 
+        if !metadata.file_type().is_file() {
+            continue;
+        }
+        let remaining = MAX_DEPLOYMENT_BYTES.saturating_sub(total_bytes);
+        if metadata.len() > remaining as u64 {
+            return Err(format!(
+                "create tarball from {}: deployment exceeds max size",
+                project_directory.display()
+            )
+            .into());
+        }
         file_count += 1;
-        let data = std::fs::read(path).map_err(|error| {
+        let data = read_regular_file_limited(path, remaining).map_err(|error| {
             format!(
                 "create tarball from {}: read file {}: {error}",
                 project_directory.display(),
@@ -260,4 +271,23 @@ impl AntspaceClient {
             service: response.service,
         }))
     }
+}
+
+fn read_regular_file_limited(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut data = Vec::new();
+    let max_read = (limit as u64).saturating_add(1);
+    file.take(max_read).read_to_end(&mut data)?;
+    Ok(data)
 }

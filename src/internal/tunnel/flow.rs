@@ -117,11 +117,12 @@ impl FlowControl {
     pub(crate) fn grant(&self, stream_id: &str, bytes: u32) {
         let credit = self.lock_streams().get(stream_id).cloned();
         if let Some(credit) = credit {
-            credit
+            let mut state = credit
                 .state
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .available += i64::from(bytes);
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.available = state.available.saturating_add(i64::from(bytes));
+            drop(state);
             credit.notify.notify_waiters();
         }
     }

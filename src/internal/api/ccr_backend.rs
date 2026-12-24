@@ -209,7 +209,7 @@ impl SessionBackend for CCRBackend {
             ),
             logs_endpoint: format!(
                 "{}?worker_epoch={}",
-                self.endpoint("otlp/logs"),
+                self.endpoint("otlp/v1/logs"),
                 self.worker_epoch()
             ),
             headers: BTreeMap::from([(
